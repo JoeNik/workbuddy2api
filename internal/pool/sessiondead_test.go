@@ -240,6 +240,47 @@ func TestStatusDisabledReasonDisabled(t *testing.T) {
 }
 
 // TestStatusDisabledReasonClearedByRevive 复活后 disabled_reason 归空。
+func TestNoteSessionDeadIfCurrentIgnoresReplacedCredential(t *testing.T) {
+	a := &auth.Auth{UID: "u1", AccessToken: "old-at", RefreshToken: "old-rt"}
+	p := New("")
+	p.Add(a)
+	generation := a.CredentialGeneration()
+
+	if p.NoteSessionDeadIfCurrent("u1", a, generation) != SessionDeadCounted ||
+		p.NoteSessionDeadIfCurrent("u1", a, generation) != SessionDeadCounted {
+		t.Fatal("precondition: current-generation failures should reach threshold minus one")
+	}
+	a.ReplaceCredentials("new-at", "new-rt")
+	got := p.NoteSessionDeadIfCurrent("u1", a, generation)
+	if got != SessionDeadStale {
+		t.Fatalf("stale generation outcome=%q want %q", got, SessionDeadStale)
+	}
+	if fails, _ := p.sessionDeadFailsOf("u1"); fails != 2 {
+		t.Fatalf("stale 12153 changed current generation counter: %d want 2", fails)
+	}
+	if st, _ := p.Status("u1"); st.Disabled {
+		t.Fatal("stale 12153 disabled account with replacement credentials")
+	}
+}
+
+func TestNoteSessionDeadIfCurrent(t *testing.T) {
+	a := &auth.Auth{UID: "u1", AccessToken: "at", RefreshToken: "rt"}
+	p := New("")
+	p.Add(a)
+	generation := a.CredentialGeneration()
+	for i := 1; i < SessionDeadThreshold(); i++ {
+		if got := p.NoteSessionDeadIfCurrent("u1", a, generation); got != SessionDeadCounted {
+			t.Fatalf("failure %d outcome=%q want %q", i, got, SessionDeadCounted)
+		}
+	}
+	if got := p.NoteSessionDeadIfCurrent("u1", a, generation); got != SessionDeadDisabled {
+		t.Fatalf("threshold outcome=%q want %q", got, SessionDeadDisabled)
+	}
+	if st, _ := p.Status("u1"); !st.Disabled {
+		t.Fatal("third current-generation 12153 did not disable account")
+	}
+}
+
 func TestStatusDisabledReasonClearedByRevive(t *testing.T) {
 	p := New("")
 	p.Add(&auth.Auth{UID: "u1"})

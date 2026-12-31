@@ -39,8 +39,11 @@ type fakeUpstream struct {
 	statePath    string
 	stateOrigin  string
 	stateReferer string
+	stateDevice  string
 	tokenPath    string
 	tokenOrigin  string
+	tokenDevice  string
+	acctDevice   string
 }
 
 // newFakeUpstream 启动模拟上游：/v2/plugin/auth/state → {state,authUrl}；
@@ -54,6 +57,7 @@ func newFakeUpstream(t *testing.T) (*httptest.Server, *fakeUpstream) {
 		st.statePath = r.URL.Path
 		st.stateOrigin = r.Header.Get("Origin")
 		st.stateReferer = r.Header.Get("Referer")
+		st.stateDevice = r.Header.Get("X-Device-Token")
 		json.NewEncoder(w).Encode(map[string]any{
 			"code": 0,
 			"data": map[string]any{
@@ -65,6 +69,7 @@ func newFakeUpstream(t *testing.T) (*httptest.Server, *fakeUpstream) {
 	mux.HandleFunc("/v2/plugin/auth/token", func(w http.ResponseWriter, r *http.Request) {
 		st.tokenPath = r.URL.Path
 		st.tokenOrigin = r.Header.Get("Origin")
+		st.tokenDevice = r.Header.Get("X-Device-Token")
 		json.NewEncoder(w).Encode(map[string]any{
 			"code": 0,
 			"data": map[string]any{
@@ -76,6 +81,7 @@ func newFakeUpstream(t *testing.T) (*httptest.Server, *fakeUpstream) {
 		})
 	})
 	mux.HandleFunc("/v2/plugin/login/account", func(w http.ResponseWriter, r *http.Request) {
+		st.acctDevice = r.Header.Get("X-Device-Token")
 		json.NewEncoder(w).Encode(map[string]any{
 			"code": 0,
 			"data": map[string]any{"uid": "u1", "nickname": "n1"},
@@ -171,6 +177,9 @@ func TestPollRealmMatchAndHitsGlobal(t *testing.T) {
 	if out["realm"] != realmGlobal {
 		t.Errorf("realm=%v want global", out["realm"])
 	}
+	if ts, ok := out["refresh_succeeded_at"].(float64); !ok || ts <= 0 {
+		t.Errorf("refresh_succeeded_at=%v want positive unix seconds", out["refresh_succeeded_at"])
+	}
 	// poll 成功后 state 文件应移除
 	if fileExists(statePath) {
 		t.Errorf("state file should be removed after poll")
@@ -210,6 +219,76 @@ func TestPollRealmMismatch(t *testing.T) {
 	// 校验在 token 请求前发生：fake 不应收到 token 请求
 	if st.tokenPath != "" {
 		t.Errorf("token path=%q want empty (should fatal before token call)", st.tokenPath)
+	}
+}
+
+// TestLoginRequestsCarryDeviceTokenForCN 国内版 OAuth 三个端点（state/token/account）
+// 都必须带 X-Device-Token；缺头会 401/12153。
+func TestLoginRequestsCarryDeviceTokenForCN(t *testing.T) {
+	t.Setenv("CODEBUDDY_LOGIN_DEVICE_TOKEN", "v3:login-test-token")
+	t.Setenv("CODEBUDDY_LOGIN_DEVICE_TOKEN_FILE", "")
+	t.Setenv("WB2A_DEVICE_TOKEN_FILE", "")
+	t.Setenv("WORKBUDDY_DEVICE_TOKEN_FILE", "")
+	t.Setenv("WB2A_DEVICE_TOKEN", "")
+	t.Setenv("WORKBUDDY_DEVICE_TOKEN", "")
+
+	ts, st := newFakeUpstream(t)
+	statePath := filepath.Join(t.TempDir(), "state.json")
+	var urlOut, pollOut bytes.Buffer
+	runURL(ts.URL, "https://www.codebuddy.cn", realmCN, statePath, ts.Client(), &urlOut)
+	runPoll(ts.URL, "https://www.codebuddy.cn", realmCN, statePath, ts.Client(), &pollOut)
+
+	if st.stateDevice != "v3:login-test-token" {
+		t.Errorf("state X-Device-Token = %q", st.stateDevice)
+	}
+	if st.tokenDevice != "v3:login-test-token" {
+		t.Errorf("token X-Device-Token = %q", st.tokenDevice)
+	}
+	if st.acctDevice != "v3:login-test-token" {
+		t.Errorf("account X-Device-Token = %q", st.acctDevice)
+	}
+}
+
+// TestLoginRequestsNoDeviceTokenForGlobal 国际版默认不带国内设备令牌。
+func TestLoginRequestsNoDeviceTokenForGlobal(t *testing.T) {
+	t.Setenv("CODEBUDDY_LOGIN_DEVICE_TOKEN", "v3:login-test-token")
+	t.Setenv("CODEBUDDY_LOGIN_DEVICE_TOKEN_FILE", "")
+	t.Setenv("WB2A_DEVICE_TOKEN_FILE", "")
+	t.Setenv("WORKBUDDY_DEVICE_TOKEN_FILE", "")
+	t.Setenv("WB2A_DEVICE_TOKEN", "")
+	t.Setenv("WORKBUDDY_DEVICE_TOKEN", "")
+
+	ts, st := newFakeUpstream(t)
+	statePath := filepath.Join(t.TempDir(), "state.json")
+	var urlOut, pollOut bytes.Buffer
+	runURL(ts.URL, "https://www.workbuddy.ai", realmGlobal, statePath, ts.Client(), &urlOut)
+	runPoll(ts.URL, "https://www.workbuddy.ai", realmGlobal, statePath, ts.Client(), &pollOut)
+
+	if st.stateDevice != "" || st.tokenDevice != "" || st.acctDevice != "" {
+		t.Errorf("global got device tokens: state=%q token=%q account=%q",
+			st.stateDevice, st.tokenDevice, st.acctDevice)
+	}
+}
+
+// TestLoginDeviceTokenFromFile 登录工具支持从文件读取设备令牌（裸 token 或 JSON 封装）。
+func TestLoginDeviceTokenFromFile(t *testing.T) {
+	t.Setenv("CODEBUDDY_LOGIN_DEVICE_TOKEN", "")
+	t.Setenv("WB2A_DEVICE_TOKEN_FILE", "")
+	t.Setenv("WORKBUDDY_DEVICE_TOKEN_FILE", "")
+	t.Setenv("WB2A_DEVICE_TOKEN", "")
+	t.Setenv("WORKBUDDY_DEVICE_TOKEN", "")
+	fp := filepath.Join(t.TempDir(), "device_token")
+	want := "v3:" + strings.Repeat("b", 1200)
+	if err := os.WriteFile(fp, []byte(`{"token":"`+want+`"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CODEBUDDY_LOGIN_DEVICE_TOKEN_FILE", fp)
+
+	if got := loginDeviceToken(realmCN); got != want {
+		t.Errorf("loginDeviceToken(cn) len=%d want %d", len(got), len(want))
+	}
+	if got := loginDeviceToken(realmGlobal); got != "" {
+		t.Errorf("loginDeviceToken(global) = %q want empty", got)
 	}
 }
 

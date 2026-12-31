@@ -119,6 +119,91 @@ func TestReloadAuthDirAddsAccount(t *testing.T) {
 	}
 }
 
+func TestReloadAuthDirPreservesTransientlyInvalidAccount(t *testing.T) {
+	dir := t.TempDir()
+	path := writeAuthFile(t, dir, "u1", "一号")
+	auths, err := auth.LoadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := New("")
+	defer p.Close()
+	p.SyncToDir(auths)
+	original := p.AuthByUID("u1")
+	if original == nil {
+		t.Fatal("initial account missing")
+	}
+
+	if err := os.WriteFile(path, []byte(`{"auth":{"accessToken":`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	p.reloadAuthDir(dir)
+	if p.AuthByUID("u1") != original {
+		t.Fatal("reload must keep the existing account while a credential file is unreadable")
+	}
+
+	writeAuthFile(t, dir, "u1", "一号恢复")
+	writeAuthFile(t, dir, "u2", "二号")
+	p.reloadAuthDir(dir)
+	if p.AuthByUID("u1") != original || p.AuthByUID("u2") == nil {
+		t.Fatal("reload did not resume after the credential file recovered")
+	}
+
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	p.reloadAuthDir(dir)
+	if p.AuthByUID("u1") != nil || p.AuthByUID("u2") == nil {
+		t.Fatal("reload did not remove the account after its file was deleted")
+	}
+}
+
+func TestReloadAuthDirRetainsUnchangedIdentity(t *testing.T) {
+	dir := t.TempDir()
+	writeAuthFile(t, dir, "u1", "一号")
+	auths, err := auth.LoadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := New("")
+	defer p.Close()
+	p.SyncToDir(auths)
+	original := p.AuthByUID("u1")
+	generation := original.CredentialGeneration()
+
+	writeAuthFile(t, dir, "u2", "二号")
+	p.reloadAuthDir(dir)
+	if p.AuthByUID("u1") != original {
+		t.Fatal("unrelated addition replaced an unchanged account identity")
+	}
+	if outcome := p.NoteSessionDeadIfCurrent("u1", original, generation); outcome != SessionDeadCounted {
+		t.Fatalf("unrelated addition invalidated an in-flight result: %s", outcome)
+	}
+}
+
+func TestReloadAuthDirKeepsAccountsWhenDirectoryCannotBeRead(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "auths")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeAuthFile(t, dir, "u1", "一号")
+	auths, err := auth.LoadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := New("")
+	defer p.Close()
+	p.SyncToDir(auths)
+
+	if err := os.Rename(dir, dir+"-offline"); err != nil {
+		t.Fatal(err)
+	}
+	p.reloadAuthDir(dir)
+	if p.AuthByUID("u1") == nil {
+		t.Fatal("unreadable auth directory was treated as an empty directory")
+	}
+}
+
 // TestReloadAuthDirPreservesState 热加载不得重置既有账号的冷却/统计状态。
 //
 // 这是本特性最关键的契约：upsertLocked 对已存在账号只换凭证。若误写成"重建条目"，
@@ -180,6 +265,44 @@ func TestReloadAuthDirRemovesDeleted(t *testing.T) {
 
 	if n := len(p.AvailableUIDs()); n != 1 {
 		t.Errorf("删除文件后账号数=%d want 1", n)
+	}
+}
+
+func TestSyncToDirKeepsPendingRotatedCredentials(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "workbuddy-pending.json")
+	fixture := `{"auth":{"accessToken":"old-at","refreshToken":"old-rt","expiresAt":1,"domain":""},"account":{"uid":"u-pending"}}`
+	if err := os.WriteFile(path, []byte(fixture), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	live, err := auth.Parse([]byte(fixture))
+	if err != nil {
+		t.Fatal(err)
+	}
+	live.FilePath = path
+	if err := os.Mkdir(path+".tmp", 0o700); err != nil {
+		t.Fatal(err)
+	}
+	committed, err := live.CommitRefreshIfCurrent(live.CredentialGeneration(), "new-at", "new-rt", "", time.Now().Unix()+3600)
+	if !committed || err == nil {
+		t.Fatalf("commit with blocked temp path: committed=%v err=%v", committed, err)
+	}
+	stale, err := auth.Parse([]byte(fixture))
+	if err != nil {
+		t.Fatal(err)
+	}
+	stale.FilePath = path
+
+	p := New("")
+	defer p.Close()
+	p.Add(live)
+	p.SyncToDir([]*auth.Auth{stale})
+	got := p.AuthByUID("u-pending")
+	if got != live {
+		t.Fatal("stale disk rescan replaced pending rotated credentials")
+	}
+	if at, rt := got.CredentialTokens(); at != "new-at" || rt != "new-rt" {
+		t.Fatalf("pending credentials lost: (%q,%q)", at, rt)
 	}
 }
 

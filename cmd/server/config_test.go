@@ -33,6 +33,42 @@ func TestLoadFile(t *testing.T) {
 	}
 }
 
+func TestLoadKeepaliveRefreshWindow(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		json      string
+		wantHours int
+		wantError bool
+	}{
+		{"omitted", `{"schedule":{}}`, 168, false},
+		{"empty", `{"schedule":{"keepalive_refresh_window":""}}`, 168, false},
+		{"configured", `{"schedule":{"keepalive_refresh_window":"36h"}}`, 36, false},
+		{"malformed", `{"schedule":{"keepalive_refresh_window":"soon"}}`, 0, true},
+		{"zero", `{"schedule":{"keepalive_refresh_window":"0s"}}`, 0, true},
+		{"negative", `{"schedule":{"keepalive_refresh_window":"-1h"}}`, 0, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "config.json")
+			if err := os.WriteFile(path, []byte(tc.json), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := Load(path)
+			if tc.wantError {
+				if err == nil || !strings.Contains(err.Error(), "schedule.keepalive_refresh_window") {
+					t.Fatalf("expected a keepalive window error, got %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := cfg.KeepaliveRefreshWindowDur.Hours(); got != float64(tc.wantHours) {
+				t.Errorf("keepalive refresh window = %v, want %dh", cfg.KeepaliveRefreshWindowDur, tc.wantHours)
+			}
+		})
+	}
+}
+
 func TestEnvOverride(t *testing.T) {
 	t.Setenv("WB2A_LISTEN", ":7777")
 	t.Setenv("WB2A_API_KEY", "envkey")
@@ -100,6 +136,9 @@ func TestNewPoolConfigDefaults(t *testing.T) {
 	if c.SessionTTL.Minutes() != 30 || c.SessionGCInterval.Minutes() != 5 {
 		t.Errorf("session durations=%v/%v", c.SessionTTL, c.SessionGCInterval)
 	}
+	if got := c.KeepaliveRefreshWindowDur.Hours(); got != 168 {
+		t.Errorf("keepalive refresh window=%v want 168h", c.KeepaliveRefreshWindowDur)
+	}
 	if c.Upstash.URL != "" || c.Upstash.Token != "" {
 		t.Errorf("upstash default should be empty: %+v", c.Upstash)
 	}
@@ -119,7 +158,8 @@ func TestPoolConfigParsedFromFile(t *testing.T) {
 			"idle_weight_per_hour":0.7,
 			"idle_weight_max":8.0
 		},
-		"session_sticky":{"enabled":false,"ttl":"1h","gc_interval":"2m"}
+		"session_sticky":{"enabled":false,"ttl":"1h","gc_interval":"2m"},
+		"schedule":{"keepalive_refresh_window":"240h"}
 	}`), 0o600)
 	c, err := Load(fp)
 	if err != nil {
@@ -145,6 +185,9 @@ func TestPoolConfigParsedFromFile(t *testing.T) {
 	}
 	if c.SessionTTL.Hours() != 1 || c.SessionGCInterval.Minutes() != 2 {
 		t.Errorf("session durations=%v/%v", c.SessionTTL, c.SessionGCInterval)
+	}
+	if c.KeepaliveRefreshWindowDur.Hours() != 240 {
+		t.Errorf("keepalive refresh window=%v want 240h", c.KeepaliveRefreshWindowDur)
 	}
 }
 

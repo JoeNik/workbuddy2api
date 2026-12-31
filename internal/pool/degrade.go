@@ -18,12 +18,10 @@ import "time"
 // 各有「知道原因的惩罚」（冷却/熔断/禁用/负缓存），不喂本计数器——惩罚已存在，
 // 再喂连败是重复计罚（任务书纪律：两机制并存取更长者，不叠加）。
 func (p *Pool) NoteFailures(uid string) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	e, ok := p.byUID[uid]
-	if !ok {
-		return
-	}
+	p.ApplyFailure(uid, Failure{Kind: FailureConsecutive})
+}
+
+func (p *Pool) noteFailuresLocked(e *entry) {
 	e.consecutiveFails++
 	if e.consecutiveFails < p.degradeThreshold {
 		p.dirty.Store(true)

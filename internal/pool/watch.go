@@ -80,13 +80,28 @@ func (p *Pool) StartAuthDirWatch(dir string) (stop func()) {
 
 // reloadAuthDir 重新扫描目录并对齐账号池。
 //
-// 全量重扫而非增量：目录只有几十个文件，全扫的代价远低于维护增量状态
-// （增量需要处理"文件改名""写了一半"等边界）。auth.LoadDir 自身跳过坏文件，
-// 故半写入的临时文件（login.sh 用 tempfile + os.replace 原子替换）不会造成误判。
+// 全量重扫而非增量：目录只有几十个文件，全扫的代价远低于维护增量状态。
+// 解析结果不完整时保留当前池：原地写文件的半写窗口不能等价于账号删除；
+// 只有下一次扫描明确读到完整文件缺失时，SyncToDir 才会剔除账号。
 func (p *Pool) reloadAuthDir(dir string) {
-	auths, err := auth.LoadDir(dir)
+	if _, ok := dirFingerprint(dir); !ok {
+		log.Printf("WARN: [watch] 重新加载 %s 失败：目录暂不可读（保持现有池状态）", dir)
+		return
+	}
+	files, err := auth.LoadAuthFiles(dir)
 	if err != nil {
 		log.Printf("WARN: [watch] 重新加载 %s 失败: %v（保持现有池状态）", dir, err)
+		return
+	}
+	auths, err := auth.LoadDirStrict(dir)
+	if err != nil {
+		log.Printf("WARN: [watch] 重新加载 %s 失败: %v（保持现有池状态）", dir, err)
+		return
+	}
+	// LoadDir 逐文件跳过 parse/read 失败。只要目录中仍有一个匹配
+	// 文件未进入结果，就不能把结果当作全量快照；等原地写入完成后再应用。
+	if len(auths) < len(files) {
+		log.Printf("WARN: [watch] 重新加载 %s 发现凭证文件暂不可读（保持现有池状态）", dir)
 		return
 	}
 	before := len(p.AvailableUIDs())
@@ -95,7 +110,6 @@ func (p *Pool) reloadAuthDir(dir string) {
 	if after != before {
 		log.Printf("[watch] auths 目录变化：账号数 %d → %d（已热加载，无需重启）", before, after)
 	} else {
-		// 数量不变但内容变了（如凭证刷新、文件改名）：仍要落一条，便于对账。
 		log.Printf("[watch] auths 目录变化：账号数保持 %d（已热加载凭证更新）", after)
 	}
 }

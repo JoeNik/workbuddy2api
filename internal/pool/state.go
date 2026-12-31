@@ -22,6 +22,48 @@ func (p *Pool) Disable(uid, reason string) {
 	}
 }
 
+// SessionDeadOutcome describes whether a generation-guarded session-dead report changed pool state.
+type SessionDeadOutcome string
+
+const (
+	SessionDeadMissing  SessionDeadOutcome = "missing"
+	SessionDeadStale    SessionDeadOutcome = "stale"
+	SessionDeadCounted  SessionDeadOutcome = "counted"
+	SessionDeadDisabled SessionDeadOutcome = "disabled"
+)
+
+func (p *Pool) NoteSessionDeadIfCurrent(uid string, a *auth.Auth, generation uint64) SessionDeadOutcome {
+	if a != nil && supersededOnDisk(a) {
+		return SessionDeadStale
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	e, ok := p.byUID[uid]
+	if !ok {
+		return SessionDeadMissing
+	}
+	if e.a != a {
+		return SessionDeadStale
+	}
+	outcome := SessionDeadStale
+	current := a.IfCredentialGeneration(generation, func() {
+		p.observeRefreshLocked(e, a.RefreshSucceededAtLocked(), a.ExpiresAtLocked(), time.Now())
+		e.sessionDeadFails++
+		if e.sessionDeadFails < sessionDeadThreshold {
+			p.dirty.Store(true)
+			outcome = SessionDeadCounted
+			return
+		}
+		e.sessionDeadFails = 0
+		p.disableLocked(e, sessionDeadReason)
+		outcome = SessionDeadDisabled
+	})
+	if !current {
+		return SessionDeadStale
+	}
+	return outcome
+}
+
 // NoteSessionDead 记录一次 ErrSessionDead（12153）——**不立即禁用**。
 // 旧行为一次 12153 即 Disable，但 12153 会被临时性触发（网络抖动/上游闪断/refresh
 // 竞态），一次失败就永久杀号会误杀健康账号（P0-1 侦察：13 个 disabled 号全部 refresh
@@ -38,6 +80,7 @@ func (p *Pool) NoteSessionDead(uid string) bool {
 	if !ok {
 		return false
 	}
+	p.observeRefreshLocked(e, e.a.RefreshSucceededAtValue(), e.a.ExpiresAtValue(), time.Now())
 	e.sessionDeadFails++
 	if e.sessionDeadFails < sessionDeadThreshold {
 		p.dirty.Store(true)
@@ -51,12 +94,33 @@ func (p *Pool) NoteSessionDead(uid string) bool {
 // ClearSessionDead 清连续 12153 计数——账号被证明未死的任何时刻调用：
 // refresh 成功（RunKeepaliveNow）、chat 成功（NoteSuccess）、手工复活（ReviveDisabled）。
 func (p *Pool) ClearSessionDead(uid string) {
+	p.clearSessionDead(uid, nil, 0)
+}
+
+// ClearSessionDeadIfCurrent clears the counter only for the Auth identity and
+// credential generation that completed the refresh.
+func (p *Pool) ClearSessionDeadIfCurrent(uid string, a *auth.Auth, generation uint64) bool {
+	if a == nil {
+		return false
+	}
+	return p.clearSessionDead(uid, a, generation)
+}
+
+func (p *Pool) clearSessionDead(uid string, current *auth.Auth, generation uint64) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if e, ok := p.byUID[uid]; ok && e.sessionDeadFails != 0 {
+	e, ok := p.byUID[uid]
+	if !ok || (current != nil && (e.a != current || !current.IfCredentialGeneration(generation, func() {}))) {
+		return false
+	}
+	if current != nil {
+		p.observeRefreshLocked(e, current.RefreshSucceededAtValue(), current.ExpiresAtValue(), time.Now())
+	}
+	if e.sessionDeadFails != 0 {
 		e.sessionDeadFails = 0
 		p.dirty.Store(true)
 	}
+	return true
 }
 
 // ReviveDisabled 人工/端点复活入口：清除 disabled + reason + 连续 12153 计数，
@@ -117,30 +181,52 @@ func (p *Pool) ManualDisabledState(uid string) (disabled bool, reason string, ok
 // 签到成功只证明余额恢复与 billing 通道健康，不证明 chat 通道健康，熔断（连续 5xx
 // 信号）不应被签到覆盖。remain==0 或禁用时只更新 credits（不动冷却/禁用）。
 func (p *Pool) ReenableIfCredits(uid string, remain int64) {
+	p.reenableIfCredits(uid, nil, 0, remain)
+}
+
+// ReenableIfCreditsIfCurrent applies a check-in balance only to the Auth identity
+// and credential generation used for that check-in.
+func (p *Pool) ReenableIfCreditsIfCurrent(uid string, a *auth.Auth, generation uint64, remain int64) bool {
+	if a == nil {
+		return false
+	}
+	return p.reenableIfCredits(uid, a, generation, remain)
+}
+
+func (p *Pool) reenableIfCredits(uid string, current *auth.Auth, generation uint64, remain int64) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if e, ok := p.byUID[uid]; ok {
-		if remain > 0 && !e.disabled {
-			p.reviveCoolingLocked(e, remain)
-		} else {
-			e.credits = remain
-		}
-		p.dirty.Store(true)
+	e, ok := p.byUID[uid]
+	if !ok || (current != nil && (e.a != current || !current.IfCredentialGeneration(generation, func() {}))) {
+		return false
 	}
+	if remain > 0 && !e.disabled {
+		p.reviveCoolingLocked(e, remain)
+	} else {
+		e.credits = remain
+	}
+	p.dirty.Store(true)
+	return true
 }
 
 // NoteError 记录一次错误：喂入唯一的连续失败计数器 fails + 累计错误 errTotal
 // （仅状态展示；原成功率 EMA 已删，此处不再喂）。达到 breakerThreshold 触发熔断
 // （指数退避），连续失败语义整体并入熔断器（不再有独立的 err 冷却）。
 func (p *Pool) NoteError(uid string) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if e, ok := p.byUID[uid]; ok {
-		e.errTotal++
-		e.lastErr = time.Now()
-		p.recordBreakerFailureLocked(e)
-		p.dirty.Store(true)
-	}
+	p.ApplyFailure(uid, Failure{Kind: FailureBreaker})
+}
+
+func (p *Pool) noteErrorLocked(e *entry) {
+	e.errTotal++
+	e.lastErr = time.Now()
+	p.recordBreakerFailureLocked(e)
+	p.dirty.Store(true)
+}
+
+// NoteFailuresIfCurrent counts a transport failure only for the credential generation that
+// issued the request. It returns false when the pool entry or credentials were replaced.
+func (p *Pool) NoteFailuresIfCurrent(uid string, a *auth.Auth, generation uint64) bool {
+	return p.ApplyFailureIfCurrent(uid, a, generation, Failure{Kind: FailureConsecutive})
 }
 
 // ModelCost 读取账号在某模型上的实测扣费观测（CostPer1k 与是否存在有效观测）。
@@ -176,8 +262,21 @@ func (p *Pool) ModelCost(uid, model string) (per1k float64, ok bool) {
 // 限免结束事件：tier 0 观测（per1k≤0）被 credit>0 观测覆盖时打一条明确日志
 // （运维据此知道"免费午餐结束了"），判定在写入口做、只看覆盖前值。
 func (p *Pool) NoteModelCost(uid, model string, credit float64, tokens int) {
+	p.noteModelCost(uid, nil, 0, model, credit, tokens)
+}
+
+// NoteModelCostIfCurrent records cost only for the request's current Auth identity
+// and credential generation.
+func (p *Pool) NoteModelCostIfCurrent(uid string, a *auth.Auth, generation uint64, model string, credit float64, tokens int) bool {
+	if a == nil {
+		return false
+	}
+	return p.noteModelCost(uid, a, generation, model, credit, tokens)
+}
+
+func (p *Pool) noteModelCost(uid string, current *auth.Auth, generation uint64, model string, credit float64, tokens int) bool {
 	if uid == "" || model == "" || tokens <= 0 {
-		return
+		return false
 	}
 	// 单价按每千 token 归一，消除请求长度差异。
 	per1k := credit / float64(tokens) * 1000
@@ -188,7 +287,10 @@ func (p *Pool) NoteModelCost(uid, model string, credit float64, tokens int) {
 	defer p.mu.Unlock()
 	e, ok := p.byUID[uid]
 	if !ok {
-		return
+		return false
+	}
+	if current != nil && (e.a != current || !current.IfCredentialGeneration(generation, func() {})) {
+		return false
 	}
 	// P1-A credits 签到外回写：credit 是本次请求的**消耗量**（上游 usage.credit，
 	// handler 侧 stats.Credit()/usageCreditTotal），不是剩余余额。顺手扣减 credits
@@ -232,6 +334,7 @@ func (p *Pool) NoteModelCost(uid, model string, credit float64, tokens int) {
 		}
 	}
 	p.dirty.Store(true) // 账本已持久化（P1-anti-monopoly）：写入口统一置脏
+	return true
 }
 
 // NoteSuccess 成功请求累加成功计数、刷新 lastSuccess，并清空连续失败与熔断运行态。
@@ -247,17 +350,40 @@ func (p *Pool) NoteSuccess(uid string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if e, ok := p.byUID[uid]; ok {
-		e.successCount++
-		e.lastSuccess = time.Now()
-		e.fails = 0
-		e.retryCount = 0
-		e.breakerUntil = time.Time{}
-		e.softStreak = 0
-		e.sessionDeadFails = 0
-		e.consecutiveFails = 0
-		e.degradeUntil = time.Time{}
-		p.dirty.Store(true)
+		p.noteSuccessLocked(e)
 	}
+}
+
+// NoteSuccessIfCurrent applies a success only to the Auth identity and credential
+// generation that issued the request. It prevents a late old request from clearing
+// state on a replacement account with the same UID.
+func (p *Pool) NoteSuccessIfCurrent(uid string, a *auth.Auth, generation uint64) bool {
+	if a == nil {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	e, ok := p.byUID[uid]
+	if !ok || e.a != a {
+		return false
+	}
+	return a.IfCredentialGeneration(generation, func() {
+		p.observeRefreshLocked(e, a.RefreshSucceededAtLocked(), a.ExpiresAtLocked(), time.Now())
+		p.noteSuccessLocked(e)
+	})
+}
+
+func (p *Pool) noteSuccessLocked(e *entry) {
+	e.successCount++
+	e.lastSuccess = time.Now()
+	e.fails = 0
+	e.retryCount = 0
+	e.breakerUntil = time.Time{}
+	e.softStreak = 0
+	e.sessionDeadFails = 0
+	e.consecutiveFails = 0
+	e.degradeUntil = time.Time{}
+	p.dirty.Store(true)
 }
 
 // Status 查询单账号状态。
@@ -472,26 +598,27 @@ func (p *Pool) statusOf(uid string, e *entry) Status {
 		// 成本台账（P1-anti-monopoly）：每模型一行（modelCost 内 TTL 未过期的
 		// 条目），运维据此自查「为什么总选它」；只读遍历零风险，过期即消失。
 		ModelCosts: p.modelCostsStatusLocked(e, now),
-		Realm:             e.a.Realm(),
-		Nickname:          e.a.Nickname,
-		Credits:           e.credits,
+		Realm:      e.a.Realm(),
+		Nickname:   e.a.Nickname,
+		Credits:    e.credits,
 		// Cooling 口径含连败降权（degradeUntil）：降权期账号不可选，运维在 /status
 		// 应看到它处于非健康态（CoolRemaining 取三截止最远者，与 healthy 或门同口径）。
-		Cooling: now.Before(e.until) || now.Before(e.breakerUntil) || now.Before(e.degradeUntil),
-		Reason:            reason,
-		Disabled:          e.disabled,
-		ManualDisabled:    e.manualDisabled,
-		SuccessCount:      e.successCount,
-		ErrTotal:          e.errTotal,
-		LastSuccessTime:   e.lastSuccess,
-		LastErrTime:       e.lastErr,
-		ConsecutiveFails:  e.consecutiveFails,
-		DegradeUntil:      e.degradeUntil,
-		Until:             e.until,
-		SoftStreak:        e.softStreak,
-		InFlight:          int(e.inFlight.Load()),
-		BreakerFails:      e.fails,
-		BreakerUntil:      e.breakerUntil,
+		Cooling:            now.Before(e.until) || now.Before(e.breakerUntil) || now.Before(e.degradeUntil),
+		Reason:             reason,
+		Disabled:           e.disabled,
+		RefreshSucceededAt: e.a.RefreshSucceededAtValue(),
+		ManualDisabled:     e.manualDisabled,
+		SuccessCount:       e.successCount,
+		ErrTotal:           e.errTotal,
+		LastSuccessTime:    e.lastSuccess,
+		LastErrTime:        e.lastErr,
+		ConsecutiveFails:   e.consecutiveFails,
+		DegradeUntil:       e.degradeUntil,
+		Until:              e.until,
+		SoftStreak:         e.softStreak,
+		InFlight:           int(e.inFlight.Load()),
+		BreakerFails:       e.fails,
+		BreakerUntil:       e.breakerUntil,
 	}
 	if st.Disabled {
 		// 禁用账号透出禁用原因（运维看不到为什么死）。

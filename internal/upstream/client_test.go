@@ -6,10 +6,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -78,6 +82,9 @@ func TestClassify(t *testing.T) {
 		{401, `{"code":12153,"msg":"Offline user session not found, rate limit"}`, ErrSessionDead},
 		{401, `Offline user session not found`, ErrSessionDead},
 		{401, `{"code":12153,"msg":"Offline user session not found"}`, ErrSessionDead},
+		// 408 请求超时可能携带旧认证信封，不得据此禁用账号。
+		{408, `{"code":12153,"msg":"Offline user session not found"}`, ErrNone},
+		{408, `{"code":11140,"msg":"request illegal"}`, ErrNone},
 		{401, `{"code":9999,"msg":"bad token"}`, ErrClient},
 		{500, `boom`, ErrServer},
 		{503, `unavailable`, ErrServer},
@@ -142,7 +149,7 @@ func TestIsWafBlocked(t *testing.T) {
 	}{
 		{403, "", true},
 		{403, "<html>blocked</html>", true},
-		{403, `{"code":1}`, false},               // 有 "code": 字段
+		{403, `{"code":1}`, false},                // 有 "code": 字段
 		{403, `{"msg":"request illegal"}`, false}, // 有 "msg": 字段（且该文案本就该走 accountFault）
 		{402, "", false},                          // 非 403
 		{429, "", false},
@@ -412,6 +419,472 @@ func TestRefreshSuccess(t *testing.T) {
 	}
 	if a.ExpiresAt <= 1 {
 		t.Errorf("expiresAt not advanced: %d", a.ExpiresAt)
+	}
+}
+
+func TestRefreshLogsDoNotContainCredentials(t *testing.T) {
+	var logs bytes.Buffer
+	oldOutput, oldFlags := log.Writer(), log.Flags()
+	log.SetOutput(&logs)
+	log.SetFlags(0)
+	t.Cleanup(func() {
+		log.SetOutput(oldOutput)
+		log.SetFlags(oldFlags)
+	})
+
+	c := testClient(func(*http.Request) (*http.Response, error) {
+		return jsonResp(200, `{"code":0,"data":{"accessToken":"new-access-secret","refreshToken":"new-refresh-secret","expiresIn":3600}}`), nil
+	})
+	a := &auth.Auth{UID: "uid-123456789", AccessToken: "old-access-secret", RefreshToken: "old-refresh-secret"}
+	if err := c.RefreshToken(a); err != nil {
+		t.Fatal(err)
+	}
+
+	got := logs.String()
+	if !strings.Contains(got, "[session] event=refresh_done") || !strings.Contains(got, "uid8=uid-1234") {
+		t.Fatalf("missing redacted session lifecycle event: %q", got)
+	}
+	for _, secret := range []string{"old-access-secret", "old-refresh-secret", "new-access-secret", "new-refresh-secret"} {
+		if strings.Contains(got, secret) {
+			t.Fatalf("session log leaked credential value %q", secret)
+		}
+	}
+}
+
+func TestChatErrorLogsDoNotContainRawResponseBody(t *testing.T) {
+	var logs bytes.Buffer
+	oldOutput, oldFlags := log.Writer(), log.Flags()
+	log.SetOutput(&logs)
+	log.SetFlags(0)
+	t.Cleanup(func() {
+		log.SetOutput(oldOutput)
+		log.SetFlags(oldFlags)
+	})
+
+	const responseBody = `{"code":60001,"msg":"requestId=req-secret please retry"}`
+	c := testClient(func(*http.Request) (*http.Response, error) {
+		return jsonResp(400, responseBody), nil
+	})
+	a := &auth.Auth{UID: "uid-123456789", AccessToken: "access-secret"}
+	_, status, _, err := c.ChatStream(a, []byte(`{"model":"glm-5.2","messages":[]}`), "", ChatMeta{})
+	if status != 400 || err == nil {
+		t.Fatalf("chat status=%d err=%v, want classified 400 error", status, err)
+	}
+	if got := logs.String(); strings.Contains(got, responseBody) || strings.Contains(got, "req-secret") || strings.Contains(got, "body=") {
+		t.Fatalf("chat error log leaked raw response data: %q", got)
+	}
+	if !strings.Contains(logs.String(), "upstream 400") {
+		t.Fatalf("chat error log lost status context: %q", logs.String())
+	}
+}
+
+func TestRefreshPersistsRotatedCredentialsBeforeReturning(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "workbuddy-u1.json")
+	fixture := `{"auth":{"accessToken":"old-at","refreshToken":"old-rt","expiresAt":1,"domain":"www.workbuddy.ai"},"account":{"uid":"u1"}}`
+	if err := os.WriteFile(path, []byte(fixture), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a, err := auth.Parse([]byte(fixture))
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.FilePath = path
+
+	c := testClient(func(*http.Request) (*http.Response, error) {
+		return jsonResp(200, `{"code":0,"data":{"accessToken":"new-at","refreshToken":"new-rt","expiresIn":3600}}`), nil
+	})
+	if err := c.RefreshToken(a); err != nil {
+		t.Fatal(err)
+	}
+
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reloaded, err := auth.Parse(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reloaded.AccessToken != "new-at" || reloaded.RefreshToken != "new-rt" {
+		t.Fatalf("refresh returned before credentials persisted: access=%q refresh=%q", reloaded.AccessToken, reloaded.RefreshToken)
+	}
+	if reloaded.RealmStored() != "global" {
+		t.Fatalf("refresh did not persist the backfilled realm: %q", reloaded.RealmStored())
+	}
+}
+
+func TestRefreshUnavailableAuthFileDoesNotSendTheRefreshRequest(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "missing", "workbuddy-u1.json")
+	a := &auth.Auth{UID: "u1", AccessToken: "old-at", RefreshToken: "old-rt", ExpiresAt: 1, FilePath: path}
+	var calls atomic.Int32
+	c := testClient(func(*http.Request) (*http.Response, error) {
+		calls.Add(1)
+		return jsonResp(200, `{"code":0,"data":{"accessToken":"new-at","refreshToken":"new-rt","expiresIn":3600}}`), nil
+	})
+
+	if err := c.RefreshToken(a); err == nil {
+		t.Fatal("refresh succeeded without a durable auth file")
+	}
+	if got := calls.Load(); got != 0 {
+		t.Fatalf("refresh request reached upstream without durable commit path: %d calls", got)
+	}
+	if a.AccessTokenValue() != "old-at" || a.RefreshTokenValue() != "old-rt" {
+		t.Fatal("failed durable preflight changed in-memory credentials")
+	}
+}
+
+func TestRefreshExistingCommitTempPathDoesNotSendRefresh(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "workbuddy-u1.json")
+	fixture := `{"auth":{"accessToken":"old-at","refreshToken":"old-rt","expiresAt":1,"domain":""},"account":{"uid":"u1"}}`
+	if err := os.WriteFile(path, []byte(fixture), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(path+".tmp", 0o700); err != nil {
+		t.Fatal(err)
+	}
+	a, err := auth.Parse([]byte(fixture))
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.FilePath = path
+	var calls atomic.Int32
+	c := testClient(func(*http.Request) (*http.Response, error) {
+		calls.Add(1)
+		return jsonResp(200, `{"code":0,"data":{"accessToken":"new-at","refreshToken":"new-rt","expiresIn":3600}}`), nil
+	})
+
+	if err := c.RefreshToken(a); err == nil {
+		t.Fatal("refresh succeeded with an unavailable exact commit temp path")
+	}
+	if got := calls.Load(); got != 0 {
+		t.Fatalf("upstream refresh calls=%d, want 0 when exact commit temp path is unavailable", got)
+	}
+	if a.AccessTokenValue() != "old-at" || a.RefreshTokenValue() != "old-rt" {
+		t.Fatal("preflight failure changed in-memory credentials")
+	}
+}
+
+func TestRefreshPersistenceFailureIsReportedAfterTokenRotation(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "workbuddy-u1.json")
+	fixture := `{"auth":{"accessToken":"old-at","refreshToken":"old-rt","expiresAt":1,"domain":""},"account":{"uid":"u1"}}`
+	if err := os.WriteFile(path, []byte(fixture), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a, err := auth.Parse([]byte(fixture))
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.FilePath = path
+	var calls atomic.Int32
+	c := testClient(func(*http.Request) (*http.Response, error) {
+		if calls.Add(1) == 1 {
+			if err := os.Mkdir(path+".tmp", 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return jsonResp(200, `{"code":0,"data":{"accessToken":"new-at","refreshToken":"new-rt","expiresIn":3600}}`), nil
+	})
+
+	if err := c.RefreshToken(a); err == nil {
+		t.Fatal("refresh reported success despite failed durable commit")
+	}
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("upstream refresh calls=%d, want one spent refresh token", got)
+	}
+	if a.AccessTokenValue() != "new-at" || a.RefreshTokenValue() != "new-rt" {
+		t.Fatal("rotated credentials were discarded after durable write failure")
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reloaded, err := auth.Parse(raw)
+	if err != nil || reloaded.AccessToken != "old-at" || reloaded.RefreshToken != "old-rt" {
+		t.Fatal("failed atomic commit changed the durable credential file")
+	}
+}
+
+func TestRefreshPersistenceFailureIsRetriedBeforeNextRotation(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "workbuddy-u1.json")
+	fixture := `{"auth":{"accessToken":"old-at","refreshToken":"old-rt","expiresAt":1,"domain":""},"account":{"uid":"u1"}}`
+	if err := os.WriteFile(path, []byte(fixture), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a, err := auth.Parse([]byte(fixture))
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.FilePath = path
+	var calls atomic.Int32
+	c := testClient(func(*http.Request) (*http.Response, error) {
+		if calls.Add(1) == 1 {
+			if err := os.Mkdir(path+".tmp", 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return jsonResp(200, `{"code":0,"data":{"accessToken":"new-at","refreshToken":"new-rt","expiresIn":3600}}`), nil
+	})
+
+	if err := c.RefreshToken(a); err == nil {
+		t.Fatal("refresh reported success despite failed durable commit")
+	}
+	if err := os.Remove(path + ".tmp"); err != nil {
+		t.Fatal(err)
+	}
+	result, err := c.RefreshTokenResult(a)
+	if err != nil {
+		t.Fatalf("persist pending rotated credentials: %v", err)
+	}
+	if result.Stale || result.Shared {
+		t.Fatalf("pending persistence retry result = %+v, want a completed local commit", result)
+	}
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("upstream refresh calls=%d, want 1 (must not replay old refresh token)", got)
+	}
+	if at, rt := a.CredentialTokens(); at != "new-at" || rt != "new-rt" {
+		t.Fatalf("rotated memory credentials lost: (%q,%q)", at, rt)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reloaded, err := auth.Parse(raw)
+	if err != nil || reloaded.AccessToken != "new-at" || reloaded.RefreshToken != "new-rt" {
+		t.Fatal("pending rotated credentials were not persisted")
+	}
+}
+
+func TestRefreshAdoptsExpiryExtendedByAnotherProcess(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "workbuddy-u1.json")
+	fixture := `{"auth":{"accessToken":"at","refreshToken":"rt","expiresAt":1,"domain":""},"account":{"uid":"u1"}}`
+	if err := os.WriteFile(path, []byte(fixture), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a, err := auth.Parse([]byte(fixture))
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.FilePath = path
+	extended := time.Now().Unix() + 3600
+	updated := fmt.Sprintf(`{"auth":{"accessToken":"at","refreshToken":"rt","expiresAt":%d,"domain":""},"account":{"uid":"u1"}}`, extended)
+	if err := os.WriteFile(path, []byte(updated), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var calls atomic.Int32
+	c := testClient(func(*http.Request) (*http.Response, error) {
+		calls.Add(1)
+		return jsonResp(200, `{"code":0,"data":{"accessToken":"other-at","refreshToken":"other-rt","expiresIn":3600}}`), nil
+	})
+
+	if err := c.RefreshToken(a); err != nil {
+		t.Fatal(err)
+	}
+	if got := calls.Load(); got != 0 {
+		t.Fatalf("upstream refresh calls=%d, want 0 after external expiry extension", got)
+	}
+	if a.ExpiresAt != extended {
+		t.Fatalf("expiry=%d, want %d", a.ExpiresAt, extended)
+	}
+}
+
+func TestRefreshCoordinatesAcrossClientsForSameAuthFile(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "workbuddy-u1.json")
+	fixture := `{"auth":{"accessToken":"old-at","refreshToken":"old-rt","expiresAt":1,"domain":""},"account":{"uid":"u1"}}`
+	if err := os.WriteFile(path, []byte(fixture), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	load := func() *auth.Auth {
+		a, err := auth.Parse([]byte(fixture))
+		if err != nil {
+			t.Fatal(err)
+		}
+		a.FilePath = path
+		return a
+	}
+
+	var calls atomic.Int32
+	entered := make(chan struct{}, 2)
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := calls.Add(1)
+		entered <- struct{}{}
+		if n == 1 {
+			<-release
+			_, _ = io.WriteString(w, `{"code":0,"data":{"accessToken":"new-at","refreshToken":"new-rt","expiresIn":3600}}`)
+			return
+		}
+		_, _ = io.WriteString(w, `{"code":0,"data":{"accessToken":"duplicate-at","refreshToken":"duplicate-rt","expiresIn":3600}}`)
+	}))
+	defer srv.Close()
+	newClient := func() *Client {
+		c := New()
+		c.HTTP, c.ChatHTTP = srv.Client(), srv.Client()
+		c.ChatBaseCN = srv.URL
+		return c
+	}
+	c1, c2 := newClient(), newClient()
+	a1, a2 := load(), load()
+	results := make(chan error, 2)
+	go func() { results <- c1.RefreshToken(a1) }()
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("first refresh did not reach mock server")
+	}
+	followerStarted := make(chan struct{})
+	go func() {
+		close(followerStarted)
+		results <- c2.RefreshToken(a2)
+	}()
+	<-followerStarted
+	// Let the second independent coordinator reach the durable-account lock while the
+	// leader remains in synthetic network I/O.
+	time.Sleep(25 * time.Millisecond)
+	close(release)
+	for range 2 {
+		if err := <-results; err != nil {
+			t.Errorf("refresh: %v", err)
+		}
+	}
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("separate clients issued %d refresh requests for one durable account, want 1", got)
+	}
+	for name, a := range map[string]*auth.Auth{"leader": a1, "follower": a2} {
+		if at, rt := a.CredentialTokens(); at != "new-at" || rt != "new-rt" {
+			t.Errorf("%s credentials=(%q,%q), want committed disk rotation", name, at, rt)
+		}
+	}
+}
+
+func TestRefreshCoordinatesAcrossClientsWhenRotatedExpiryIsMissing(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "workbuddy-u1.json")
+	fixture := `{"auth":{"accessToken":"old-at","refreshToken":"old-rt","expiresAt":1,"domain":""},"account":{"uid":"u1"}}`
+	if err := os.WriteFile(path, []byte(fixture), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	load := func() *auth.Auth {
+		a, err := auth.Parse([]byte(fixture))
+		if err != nil {
+			t.Fatal(err)
+		}
+		a.FilePath = path
+		return a
+	}
+
+	var calls atomic.Int32
+	entered := make(chan struct{}, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		entered <- struct{}{}
+		_, _ = io.WriteString(w, `{"code":0,"data":{"accessToken":"new-at","refreshToken":"new-rt"}}`)
+	}))
+	defer srv.Close()
+	newClient := func() *Client {
+		c := New()
+		c.HTTP, c.ChatHTTP = srv.Client(), srv.Client()
+		c.ChatBaseCN = srv.URL
+		return c
+	}
+
+	c1, c2 := newClient(), newClient()
+	a1, a2 := load(), load()
+	results := make(chan error, 2)
+	go func() { results <- c1.RefreshToken(a1) }()
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("first refresh did not reach mock server")
+	}
+	go func() { results <- c2.RefreshToken(a2) }()
+	for range 2 {
+		if err := <-results; err != nil {
+			t.Errorf("refresh: %v", err)
+		}
+	}
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("separate clients issued %d refresh requests when rotated expiry was omitted, want 1", got)
+	}
+	if at, rt := a2.CredentialTokens(); at != "new-at" || rt != "new-rt" {
+		t.Fatalf("follower credentials=(%q,%q), want committed disk rotation", at, rt)
+	}
+}
+
+func TestRefreshTokenSingleFlight(t *testing.T) {
+	var calls atomic.Int32
+	entered := make(chan struct{}, 1)
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+		<-release
+		_, _ = io.WriteString(w, `{"code":0,"data":{"accessToken":"newat","refreshToken":"newrt","expiresIn":3600}}`)
+	}))
+	defer srv.Close()
+
+	c := New()
+	c.HTTP = srv.Client()
+	c.ChatHTTP = srv.Client()
+	c.ChatBaseCN = srv.URL
+	a := &auth.Auth{AccessToken: "oldat", RefreshToken: "oldrt", ExpiresAt: 1}
+
+	const callers = 16
+	start := make(chan struct{})
+	results := make(chan error, callers)
+	var ready sync.WaitGroup
+	ready.Add(callers)
+	for i := 0; i < callers; i++ {
+		go func() {
+			ready.Done()
+			<-start
+			results <- c.RefreshToken(a)
+		}()
+	}
+	ready.Wait()
+	close(start)
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("refresh request did not reach mock server")
+	}
+	// Keep the leader in network I/O long enough for the released callers to join it.
+	time.Sleep(25 * time.Millisecond)
+	close(release)
+
+	for i := 0; i < callers; i++ {
+		if err := <-results; err != nil {
+			t.Errorf("caller %d: refresh returned error: %v", i, err)
+		}
+	}
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("concurrent refresh calls = %d, want 1", got)
+	}
+	if a.AccessTokenValue() != "newat" {
+		t.Fatal("successful shared refresh did not update credentials")
+	}
+}
+
+func TestRefreshAdvancesCredentialGeneration(t *testing.T) {
+	c := testClient(func(*http.Request) (*http.Response, error) {
+		return jsonResp(200, `{"code":0,"data":{"accessToken":"newat","refreshToken":"newrt","expiresIn":3600}}`), nil
+	})
+	a := &auth.Auth{AccessToken: "oldat", RefreshToken: "oldrt", ExpiresAt: 1}
+	before := a.CredentialGeneration()
+	if err := c.RefreshToken(a); err != nil {
+		t.Fatal(err)
+	}
+	if got := a.CredentialGeneration(); got <= before {
+		t.Fatalf("generation after token rotation = %d, want greater than %d", got, before)
 	}
 }
 

@@ -5,6 +5,7 @@ package scheduler
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"sync"
 	"time"
@@ -21,14 +22,15 @@ import (
 // 任务开关用「禁用」命名而非「启用」：零值 Config 即六类任务都启用（hours 回落默认），
 // 与引入开关前的行为逐字一致（老调用方/老测试无需改动）。
 type Config struct {
-	Pool           *pool.Pool
-	Upstream       *upstream.Client
-	CheckinHours   []int // 默认 [9, 21]
-	TravelHours    []int // 默认 [9,21]：一趟派出 + 一趟领奖闭环
-	ActivityHours  []int // 默认 [10]
-	KeepaliveHours []int // 默认 [22]
-	SchoolHours    []int // 默认 [12]：开学季任务（迁移自系统 crontab）
-	CatHours       []int // 默认 [1]：夜猫子任务（迁移自系统 crontab）
+	Pool                   *pool.Pool
+	Upstream               *upstream.Client
+	CheckinHours           []int         // 默认 [9, 21]
+	TravelHours            []int         // 默认 [9,21]：一趟派出 + 一趟领奖闭环
+	ActivityHours          []int         // 默认 [10]
+	KeepaliveHours         []int         // 默认 [22]
+	KeepaliveRefreshWindow time.Duration // 排程保活刷新窗口，默认 168h；RunKeepaliveNow 手动全量
+	SchoolHours            []int         // 默认 [12]：开学季任务（迁移自系统 crontab）
+	CatHours               []int         // 默认 [1]：夜猫子任务（迁移自系统 crontab）
 	// ActivityReportCount 每号每次活跃上报的条数：领猫前置需 5 次对话，
 	// 默认 5 条同一 conversationId 内多轮上报把 chat_5 刷满；0/缺省=1 兼容旧行为。
 	ActivityReportCount int
@@ -73,6 +75,21 @@ type Scheduler struct {
 }
 
 // New 构建。
+func safeTaskError(err error) string {
+	if err == nil {
+		return ""
+	}
+	var ue *upstream.Error
+	if errors.As(err, &ue) {
+		return fmt.Sprintf("upstream %s http=%d", ue.Kind, ue.Status)
+	}
+	var sessionDead *upstream.SessionDeadError
+	if errors.As(err, &sessionDead) {
+		return "upstream session_dead"
+	}
+	return "error"
+}
+
 func New(cfg Config) *Scheduler {
 	if len(cfg.CheckinHours) == 0 {
 		cfg.CheckinHours = []int{9, 21}
@@ -85,6 +102,9 @@ func New(cfg Config) *Scheduler {
 	}
 	if len(cfg.KeepaliveHours) == 0 {
 		cfg.KeepaliveHours = []int{22}
+	}
+	if cfg.KeepaliveRefreshWindow <= 0 {
+		cfg.KeepaliveRefreshWindow = 168 * time.Hour
 	}
 	if len(cfg.SchoolHours) == 0 {
 		cfg.SchoolHours = []int{12}
@@ -280,7 +300,7 @@ func (s *Scheduler) dispatch(ctx context.Context, k taskKind) {
 	case taskActivity:
 		s.runActivity(ctx)
 	case taskKeepalive:
-		s.RunKeepaliveNow()
+		s.runKeepaliveScheduled()
 	case taskSchool:
 		s.RunSchoolNow()
 	case taskCat:
@@ -336,31 +356,28 @@ func (s *Scheduler) CheckinAll() ([]CheckinOutcome, error) {
 		}
 		// 停机跨过 token 有效期（关机过夜/容器长期停跑）时先补一次刷新，否则签到必然 401 白跑。
 		if a.NeedsRefresh(checkinRefreshSkew) {
-			if err := s.cfg.Upstream.RefreshToken(a); err != nil {
-				log.Printf("checkin %s refresh: %v", logfmt.Label(st.UID, st.Nickname), err)
+			refreshResult, err := s.cfg.Upstream.RefreshTokenResult(a)
+			if err != nil {
+				log.Printf("checkin %s refresh: %s", logfmt.Label(st.UID, st.Nickname), safeTaskError(err))
 				var ue *upstream.Error
-				if errors.As(err, &ue) && ue.Kind == upstream.ErrSessionDead {
-					if s.cfg.Pool.NoteSessionDead(st.UID) {
+				var sessionDead *upstream.SessionDeadError
+				if !refreshResult.Shared && (errors.As(err, &sessionDead) || (errors.As(err, &ue) && ue.Kind == upstream.ErrSessionDead)) {
+					outcome := s.cfg.Pool.NoteSessionDeadIfCurrent(st.UID, a, refreshResult.Generation)
+					if outcome == pool.SessionDeadDisabled {
 						log.Printf("WARN: checkin %s: 连续 %d 次 12153 session dead — 禁用", logfmt.Label(st.UID, st.Nickname), pool.SessionDeadThreshold())
 					}
 				}
-				// 刷新只是"提前补票"：token 若仍有效，继续照常签到（否则刷新接口抖动
-				// 会让本可成功的签到被白白跳过）；真正过期才判定失败。
+				// 刷新只是"提前补票"：token 若仍有效，继续照常签到；真正过期才失败。
 				if a.NeedsRefresh(0) {
 					oc.Status, oc.Detail = CheckinFail, "refresh: "+err.Error()
 					failN++
 					out = append(out, oc)
 					continue
 				}
-			} else {
-				a.BackfillRealm() // 老 auth 空 realm → 落盘前补标识（幂等：已有不动）
-				if err := a.SaveAtomic(); err != nil {
-					// 刷新成功但落盘失败：重启会用旧 token，必须暴露。
-					log.Printf("checkin %s save: %v", logfmt.Label(st.UID, st.Nickname), err)
-				}
 			}
 		}
 		// 签到返回错误（含"今天已签到"）也继续查余额：余额恢复即可解冻账号。
+		checkinGeneration := a.CredentialGeneration()
 		if err := s.cfg.Upstream.DailyCheckin(a); err != nil {
 			if upstream.IsAlreadyCheckin(err) {
 				// "今天已签到"是幂等成功，不是错误：不填 detail，免得回执里
@@ -369,7 +386,7 @@ func (s *Scheduler) CheckinAll() ([]CheckinOutcome, error) {
 			} else {
 				oc.Status = CheckinFail
 				oc.Detail = err.Error()
-				log.Printf("checkin %s: %v", logfmt.Label(st.UID, st.Nickname), err)
+				log.Printf("checkin %s: %s", logfmt.Label(st.UID, st.Nickname), safeTaskError(err))
 			}
 		} else {
 			oc.Status = CheckinOK
@@ -378,15 +395,16 @@ func (s *Scheduler) CheckinAll() ([]CheckinOutcome, error) {
 		// ExpiringSoonWindow<=0 时退化为纯总量（与引入前一致）。
 		remain, buckets, err := s.cfg.Upstream.UserResourceDetailed(a, s.cfg.ExpiringSoonWindow)
 		if err != nil {
-			log.Printf("user-resource %s: %v", logfmt.Label(st.UID, st.Nickname), err)
+			log.Printf("user-resource %s: %s", logfmt.Label(st.UID, st.Nickname), safeTaskError(err))
 			oc.Status = CheckinFail
 			oc.Detail = joinDetail(oc.Detail, "resource: "+err.Error())
 			failN++
 			out = append(out, oc)
 			continue
 		}
-		s.cfg.Pool.ReenableIfCredits(st.UID, remain)
-		s.cfg.Pool.SetCreditsDetailed(st.UID, remain, buckets.Expiring)
+		generation := checkinGeneration
+		s.cfg.Pool.ReenableIfCreditsIfCurrent(st.UID, a, generation, remain)
+		s.cfg.Pool.SetCreditsDetailedIfCurrent(st.UID, a, generation, remain, buckets.Expiring)
 		oc.Credits = &remain
 		switch oc.Status {
 		case CheckinOK:
@@ -681,28 +699,38 @@ func (s *Scheduler) markRewardClaimed(uid string) {
 // 连续 sessionDeadThreshold 次（3 次）才禁用（P0-1：13 个 disabled 号全是历史误判）。
 // 刷新成功 → ClearSessionDead 清计数（错误判定的账号有复活路径）。
 func (s *Scheduler) RunKeepaliveNow() {
+	s.runKeepalive(0)
+}
+
+// runKeepaliveScheduled is the periodic selective sweep; manual invocations stay full.
+func (s *Scheduler) runKeepaliveScheduled() {
+	s.runKeepalive(s.cfg.KeepaliveRefreshWindow)
+}
+
+func (s *Scheduler) runKeepalive(window time.Duration) {
 	for _, st := range s.cfg.Pool.List() {
 		if st.Disabled {
 			continue
 		}
 		a := s.cfg.Pool.AuthByUID(st.UID)
-		if a == nil || a.RefreshTokenValue() == "" {
+		if a == nil || a.RefreshTokenValue() == "" || (window > 0 && !a.NeedsRefresh(window)) {
 			continue
 		}
-		if err := s.cfg.Upstream.RefreshToken(a); err != nil {
-			log.Printf("keepalive %s: %v", logfmt.Label(st.UID, st.Nickname), err)
+		refreshResult, err := s.cfg.Upstream.RefreshTokenResult(a)
+		if err != nil {
+			log.Printf("keepalive %s: %s", logfmt.Label(st.UID, st.Nickname), safeTaskError(err))
 			var ue *upstream.Error
-			if errors.As(err, &ue) && ue.Kind == upstream.ErrSessionDead {
-				if s.cfg.Pool.NoteSessionDead(st.UID) {
+			var sessionDead *upstream.SessionDeadError
+			if !refreshResult.Shared && (errors.As(err, &sessionDead) || (errors.As(err, &ue) && ue.Kind == upstream.ErrSessionDead)) {
+				outcome := s.cfg.Pool.NoteSessionDeadIfCurrent(st.UID, a, refreshResult.Generation)
+				if outcome == pool.SessionDeadDisabled {
 					log.Printf("WARN: keepalive %s: 连续 %d 次 12153 session dead — 禁用", logfmt.Label(st.UID, st.Nickname), pool.SessionDeadThreshold())
 				}
 			}
 			continue
 		}
-		s.cfg.Pool.ClearSessionDead(st.UID) // 刷新成功清误判计数，失败不该累计
-		a.BackfillRealm()                   // 老 auth 空 realm → 落盘前补标识（幂等：已有不动）
-		if err := a.SaveAtomic(); err != nil {
-			log.Printf("keepalive %s save: %v", logfmt.Label(st.UID, st.Nickname), err)
+		if !refreshResult.Stale {
+			s.cfg.Pool.ClearSessionDeadIfCurrent(st.UID, a, refreshResult.Generation)
 		}
 	}
 }

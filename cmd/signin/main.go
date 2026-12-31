@@ -5,7 +5,6 @@ package main
 import (
 	"errors"
 	"fmt"
-	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -38,6 +37,7 @@ func main() {
 		os.Exit(1)
 	}
 	up := upstream.New()
+	up.ApplyDeviceTokenEnv()
 	// 允许按 realm 路由：global 账号的签到/余额会打到 global base（workbuddy.ai），
 	// 由幂等码兜底为「未开启/不适用」，而不是误打到 CN base 产生签到成功的假象。
 	// 纯 CN 部署无 global 账号时此开关无影响（账号 realm 全 cn → 全走 CN base）。
@@ -73,11 +73,8 @@ func main() {
 				failN++
 				continue
 			}
-			// refresh 后写回文件（权限问题已修复）；落盘失败必须暴露，否则重启回旧 token
-			a.BackfillRealm() // 老 auth 空 realm → 落盘前补标识（幂等：已有不动）
-			if err := a.SaveAtomic(); err != nil {
-				log.Printf("signin %s save: %v", a.UID, err)
-			}
+			// RefreshToken 已在返回前完成 realm 回填与原子写盘；不要再次用可能过期的
+			// 调用方快照覆盖刚提交的轮换凭证。
 		}
 
 		err = up.DailyCheckin(a)

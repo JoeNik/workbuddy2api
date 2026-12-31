@@ -2,6 +2,7 @@
 package upstream
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -51,6 +52,115 @@ func TestDeviceTokenInjected_WhenSet(t *testing.T) {
 				t.Errorf("X-Device-Token = %q want %q", got, "tok-from-auth")
 			}
 		})
+	}
+}
+
+// TestDeviceTokenInjectedOnCommonRPC 设备令牌必须覆盖 RPC/REST 共享路径：
+// refresh、/v3/config、模型探测、report/busy 等全部走 CommonHeaders；缺头会触发 401/12153。
+// 注入时同时剥离 X-Machine-ID / X-Session-ID（客户端从不发这两个头）。
+func TestDeviceTokenInjectedOnCommonRPC(t *testing.T) {
+	a := &auth.Auth{AccessToken: "at", UID: "u1", DeviceToken: "v3:test-token"}
+	c := &Client{}
+	for _, tc := range []struct {
+		name  string
+		apply func(*http.Request)
+	}{
+		{"common", func(req *http.Request) { c.CommonHeaders(req, a) }},
+		{"refresh", func(req *http.Request) { c.RefreshHeaders(req, a) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req, _ := http.NewRequest(http.MethodPost, "https://example.invalid/", nil)
+			req.Header.Set("X-Machine-ID", "machine")
+			req.Header.Set("X-Session-ID", "session")
+			tc.apply(req)
+			if got := req.Header.Get("X-Device-Token"); got != "v3:test-token" {
+				t.Errorf("X-Device-Token = %q want %q", got, "v3:test-token")
+			}
+			if got := req.Header.Get("X-Machine-ID"); got != "" {
+				t.Errorf("X-Machine-ID = %q want empty", got)
+			}
+			if got := req.Header.Get("X-Session-ID"); got != "" {
+				t.Errorf("X-Session-ID = %q want empty", got)
+			}
+		})
+	}
+}
+
+// TestDeviceTokenFileAcceptsLargeJSONToken 真实 token 约 1.2KB（新版可达 20-30KB），
+// 文件可能是裸 token 或 {"token":"..."} 封装；超过旧的 1KB 上限必须仍可读取。
+func TestDeviceTokenFileAcceptsLargeJSONToken(t *testing.T) {
+	dir := t.TempDir()
+	tok := "v3:" + strings.Repeat("a", 1200)
+	cases := []struct {
+		name string
+		raw  []byte
+	}{
+		{"bare", []byte(tok + "\n")},
+		{"json", func() []byte {
+			b, _ := json.Marshal(map[string]string{"token": tok})
+			return b
+		}()},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fp := filepath.Join(dir, tc.name+".json")
+			if err := os.WriteFile(fp, tc.raw, 0o600); err != nil {
+				t.Fatalf("write file: %v", err)
+			}
+			save := resetDeviceTokenFileCache(fp)
+			defer save()
+			c := &Client{DeviceTokenFile: fp}
+			if got := c.resolveDeviceToken(&auth.Auth{}); got != tok {
+				t.Errorf("resolveDeviceToken() len=%d want %d", len(got), len(tok))
+			}
+		})
+	}
+}
+
+// TestDeviceTokenFileRejectsInvalidCharacters 文件内容必须是无空白/控制字符的可见 ASCII；
+// 带控制字符或内部空格的脏数据不得注入请求头。
+func TestDeviceTokenFileRejectsInvalidToken(t *testing.T) {
+	dir := t.TempDir()
+	for _, tc := range []struct {
+		name string
+		raw  string
+	}{
+		{"control", "v3:abc\x01def"},
+		{"inner_space", "v3:abc def"},
+		{"empty_json", `{"token":""}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fp := filepath.Join(dir, tc.name)
+			if err := os.WriteFile(fp, []byte(tc.raw), 0o600); err != nil {
+				t.Fatalf("write file: %v", err)
+			}
+			save := resetDeviceTokenFileCache(fp)
+			defer save()
+			c := &Client{DeviceTokenFile: fp}
+			if got := c.resolveDeviceToken(&auth.Auth{}); got != "" {
+				t.Errorf("resolveDeviceToken() = %q want empty", got)
+			}
+		})
+	}
+}
+
+// TestApplyDeviceTokenEnv CLI 工具（signin/credit/activity）复用同一环境变量入口。
+func TestApplyDeviceTokenEnv(t *testing.T) {
+	t.Setenv("WB2A_DEVICE_TOKEN", "env-token")
+	t.Setenv("WB2A_DEVICE_TOKEN_FILE", "/tmp/env-token-file")
+	c := &Client{}
+	c.ApplyDeviceTokenEnv()
+	if c.DeviceToken != "env-token" {
+		t.Errorf("DeviceToken = %q want env-token", c.DeviceToken)
+	}
+	if c.DeviceTokenFile != "/tmp/env-token-file" {
+		t.Errorf("DeviceTokenFile = %q want /tmp/env-token-file", c.DeviceTokenFile)
+	}
+	// 已显式配置的值不被环境变量覆盖。
+	c2 := &Client{DeviceToken: "cfg", DeviceTokenFile: "/cfg/file"}
+	c2.ApplyDeviceTokenEnv()
+	if c2.DeviceToken != "cfg" || c2.DeviceTokenFile != "/cfg/file" {
+		t.Errorf("explicit config overwritten: %+v", c2)
 	}
 }
 
@@ -137,11 +247,11 @@ func TestDeviceTokenFromConfigOrFile_Overrides(t *testing.T) {
 	}
 }
 
-// TestDeviceTokenFileTooLarge 文件超过 1KB 时忽略不注入。
+// TestDeviceTokenFileTooLarge 文件超过 64KiB 上限时忽略不注入。
 func TestDeviceTokenFileTooLarge(t *testing.T) {
 	dir := t.TempDir()
 	fp := filepath.Join(dir, "device_token")
-	if err := os.WriteFile(fp, []byte(strings.Repeat("x", 2048)), 0o600); err != nil {
+	if err := os.WriteFile(fp, []byte(strings.Repeat("x", deviceTokenFileMaxLen+1)), 0o600); err != nil {
 		t.Fatalf("write file: %v", err)
 	}
 	save := resetDeviceTokenFileCache(fp)
@@ -154,7 +264,7 @@ func TestDeviceTokenFileTooLarge(t *testing.T) {
 }
 
 // resetDeviceTokenFileCache 替换全局 device token 文件缓存并返回恢复函数。
-// 文件缓存 5 分钟 TTL，测试间需清空避免串扰。
+// 文件缓存 1 分钟 TTL，测试间需清空避免串扰。
 func resetDeviceTokenFileCache(path string) (restore func()) {
 	dtFileCache.mu.Lock()
 	origPath := dtFileCache.path

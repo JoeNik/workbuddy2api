@@ -6,6 +6,8 @@ package pool
 import (
 	"strings"
 	"time"
+
+	"workbuddy2api/internal/auth"
 )
 
 // SetCredits 只更新账号余额总量，不动快过架子集（creditsExpiring）——
@@ -27,19 +29,35 @@ func (p *Pool) SetCredits(uid string, credits int64) {
 // SetCreditsDetailed 更新账号余额总量 + 快过架子集（签到时调用，供优先消耗快过期积分）。
 // expiring 会被钳到 [0, credits]：上游分桶异常时不污染权重。
 func (p *Pool) SetCreditsDetailed(uid string, credits, expiring int64) {
+	p.setCreditsDetailed(uid, nil, 0, credits, expiring)
+}
+
+// SetCreditsDetailedIfCurrent applies a balance snapshot only to the Auth identity
+// and credential generation used for that check-in.
+func (p *Pool) SetCreditsDetailedIfCurrent(uid string, a *auth.Auth, generation uint64, credits, expiring int64) bool {
+	if a == nil {
+		return false
+	}
+	return p.setCreditsDetailed(uid, a, generation, credits, expiring)
+}
+
+func (p *Pool) setCreditsDetailed(uid string, current *auth.Auth, generation uint64, credits, expiring int64) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if e, ok := p.byUID[uid]; ok {
-		if expiring < 0 {
-			expiring = 0
-		}
-		if expiring > credits {
-			expiring = credits
-		}
-		e.credits = credits
-		e.creditsExpiring = expiring
-		p.dirty.Store(true)
+	e, ok := p.byUID[uid]
+	if !ok || (current != nil && (e.a != current || !current.IfCredentialGeneration(generation, func() {}))) {
+		return false
 	}
+	if expiring < 0 {
+		expiring = 0
+	}
+	if expiring > credits {
+		expiring = credits
+	}
+	e.credits = credits
+	e.creditsExpiring = expiring
+	p.dirty.Store(true)
+	return true
 }
 
 // Cooldown 冷却账号至 now+d（即时冷却：CoolSoft 429 / CoolHard 余额耗尽）。
@@ -51,18 +69,16 @@ func (p *Pool) SetCreditsDetailed(uid string, credits, expiring int64) {
 //   - 不再做 softStreak 指数堆加：固定 d 即最终时长。CoolSoft 的精确对齐请用
 //     CooldownSoftUntil（有界、对齐上游重置时间）。
 func (p *Pool) Cooldown(uid string, kind CoolKind, d time.Duration, reason string) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if e, ok := p.byUID[uid]; ok {
-		e.until = time.Now().Add(d)
-		e.coolKind = kind
-		e.reason = reason
-		// 非模型级冷却入口：清空 6004 模型级独立冷却表（modelCooldowns），
-		// 避免上一次模型级限流的模型豁免泄漏到本次**账号级**限流上
-		// （否则换模型请求会错误绕过本次冷却）。
-		e.modelCooldowns = nil
-		p.dirty.Store(true)
-	}
+	p.ApplyFailure(uid, Failure{Kind: FailureCooldown, CoolKind: kind, Duration: d, Reason: reason})
+}
+
+func (p *Pool) cooldownLocked(e *entry, kind CoolKind, until time.Time, reason string) {
+	e.until = until
+	e.coolKind = kind
+	e.reason = reason
+	// 账号级冷却清空模型豁免，防止切模型时错误绕过冷却。
+	e.modelCooldowns = nil
+	p.dirty.Store(true)
 }
 
 // CooldownSoftForModel 429 的**模型级**软冷却入口（issue #31）：把该模型的冷却截止
@@ -82,31 +98,25 @@ func (p *Pool) CooldownSoftForModel(uid string, base time.Duration, resetAt time
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if e, ok := p.byUID[uid]; ok {
-		now := time.Now()
-		if !resetAt.IsZero() {
-			// 有上游重置时间：冷却截止 = min(resetAt, now+softRateMax)，不做指数放大。
-			if e.modelCooldowns == nil {
-				e.modelCooldowns = map[string]modelCooldown{}
-			}
-			e.modelCooldowns[model] = modelCooldown{
-				Until:   p.cappedSoftUntilLocked(now, resetAt),
-				ResetAt: resetAt,
-				Reason:  reason,
-			}
-		} else {
-			// 无解析时间（普通软冷却）：有界退避（base 起按 softStreak 翻倍、封顶
-			// softRateMax）。注意：**在软冷却中**（until 未到期）时不推进/不延长。
-			if e.coolKind != CoolSoft || !now.Before(e.until) {
-				d := p.softDurationLocked(base, e.softStreak+1)
-				e.softStreak++
-				e.until = now.Add(d)
-			}
-			e.coolKind = CoolSoft
-			e.reason = reason
-			e.modelCooldowns = nil
-		}
-		p.dirty.Store(true)
+		p.cooldownSoftForModelLocked(e, base, resetAt, model, reason)
 	}
+}
+
+func (p *Pool) cooldownSoftForModelLocked(e *entry, base time.Duration, resetAt time.Time, model, reason string) {
+	if resetAt.IsZero() {
+		p.cooldownSoftRateLocked(e, base, resetAt, reason)
+		return
+	}
+	// 有上游重置时间：冷却截止 = min(resetAt, now+softRateMax)，不做指数放大。
+	if e.modelCooldowns == nil {
+		e.modelCooldowns = map[string]modelCooldown{}
+	}
+	e.modelCooldowns[model] = modelCooldown{
+		Until:   p.cappedSoftUntilLocked(time.Now(), resetAt),
+		ResetAt: resetAt,
+		Reason:  reason,
+	}
+	p.dirty.Store(true)
 }
 
 // BlockModelBackoff 11102「该后端无此模型」的 (账号, 模型) 负缓存入口（handler.applyErrorPolicy
@@ -130,7 +140,13 @@ func (p *Pool) BlockModelBackoff(uid, model, reason string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	e, ok := p.byUID[uid]
-	if !ok {
+	if ok {
+		p.blockModelBackoffLocked(e, model, reason)
+	}
+}
+
+func (p *Pool) blockModelBackoffLocked(e *entry, model, reason string) {
+	if model == "" {
 		return
 	}
 	now := time.Now()
@@ -161,24 +177,38 @@ func (p *Pool) BlockModelBackoff(uid, model, reason string) {
 // 6004 有自身上游重置墙钟语义，成功不该抹掉（见 NoteSuccess 注释）。reason 前缀判定区分两者：
 // 11102 条目的 reason 恒以 "11102" 开头（见上游 BlockModelReason）。
 func (p *Pool) BlockModelClear(uid, model string) {
+	p.blockModelClear(uid, nil, 0, model)
+}
+
+// BlockModelClearIfCurrent clears a model block only for the request's Auth identity
+// and credential generation.
+func (p *Pool) BlockModelClearIfCurrent(uid string, a *auth.Auth, generation uint64, model string) bool {
+	if a == nil {
+		return false
+	}
+	return p.blockModelClear(uid, a, generation, model)
+}
+
+func (p *Pool) blockModelClear(uid string, current *auth.Auth, generation uint64, model string) bool {
 	if uid == "" || model == "" {
-		return
+		return false
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	e, ok := p.byUID[uid]
-	if !ok || len(e.modelCooldowns) == 0 {
-		return
+	if !ok || (current != nil && (e.a != current || !current.IfCredentialGeneration(generation, func() {}))) || len(e.modelCooldowns) == 0 {
+		return false
 	}
 	mc, exists := e.modelCooldowns[model]
 	if !exists || !strings.HasPrefix(mc.Reason, "11102") {
-		return
+		return false
 	}
 	delete(e.modelCooldowns, model)
 	if len(e.modelCooldowns) == 0 {
 		e.modelCooldowns = nil
 	}
 	p.dirty.Store(true)
+	return true
 }
 
 // CooldownSoftRate 429/限流文案的**账号级**软冷却入口（handler.applyErrorPolicy 调用）。
@@ -199,20 +229,24 @@ func (p *Pool) CooldownSoftRate(uid string, base time.Duration, resetAt time.Tim
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if e, ok := p.byUID[uid]; ok {
-		now := time.Now()
-		if !resetAt.IsZero() {
-			e.until = p.cappedSoftUntilLocked(now, resetAt)
-		} else if e.coolKind != CoolSoft || !now.Before(e.until) {
-			// 新限流（不在有效软冷却中）：推进有界退避；兜底探测（仍在软冷却中）不翻倍。
-			d := p.softDurationLocked(base, e.softStreak+1)
-			e.softStreak++
-			e.until = now.Add(d)
-		}
-		e.coolKind = CoolSoft
-		e.reason = reason
-		e.modelCooldowns = nil // 账号级软冷却：清空模型豁免（切模型不绕过）
-		p.dirty.Store(true)
+		p.cooldownSoftRateLocked(e, base, resetAt, reason)
 	}
+}
+
+func (p *Pool) cooldownSoftRateLocked(e *entry, base time.Duration, resetAt time.Time, reason string) {
+	now := time.Now()
+	if !resetAt.IsZero() {
+		e.until = p.cappedSoftUntilLocked(now, resetAt)
+	} else if e.coolKind != CoolSoft || !now.Before(e.until) {
+		// 新限流：推进有界退避；仍在软冷却中的兜底探测不翻倍。
+		d := p.softDurationLocked(base, e.softStreak+1)
+		e.softStreak++
+		e.until = now.Add(d)
+	}
+	e.coolKind = CoolSoft
+	e.reason = reason
+	e.modelCooldowns = nil // 账号级软冷却：清空模型豁免（切模型不绕过）
+	p.dirty.Store(true)
 }
 
 // cappedSoftUntilLocked 把上游重置墙钟截断到 softRateMax（now+softRateMax 与 resetAt
@@ -286,8 +320,7 @@ func (p *Pool) recordBreakerFailureLocked(e *entry) {
 // CooldownUntilTomorrow4AM 冷却到下一个 04:00（本地时区）。
 // 用于 ErrHardCredit 场景：积分耗尽账号等签到任务（09:00/21:00）恢复。
 func (p *Pool) CooldownUntilTomorrow4AM(uid string, reason string) {
-	now := time.Now()
-	p.Cooldown(uid, CoolHard, nextDay4AM(now).Sub(now), reason)
+	p.ApplyFailure(uid, Failure{Kind: FailureCreditCooldown, Reason: reason, ResetAt: nextDay4AM(time.Now())})
 }
 
 // nextDay4AM 返回 now 之后最近的一个 04:00（与 now 同一时区）。

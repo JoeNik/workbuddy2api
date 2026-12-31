@@ -6,7 +6,10 @@
 // 两个命令共用同一份定义，消除漂移源头。
 package config
 
-import "fmt"
+import (
+	"fmt"
+	"time"
+)
 
 // Schedule 排程配置段（对应 config.json 的 "schedule" 对象）。
 //
@@ -14,12 +17,13 @@ import "fmt"
 // cmd/server 与 cmd/activity 共用本结构，默认值由 DefaultSchedule 填充、
 // 缺省归一由 Normalize 完成——两命令走同一份语义，不再各自复制。
 type Schedule struct {
-	CheckinHours   []int `json:"checkin_hours"`   // [9,21]
-	TravelHours    []int `json:"travel_hours"`    // [9,21]
-	ActivityHours  []int `json:"activity_hours"`  // [10]
-	KeepaliveHours []int `json:"keepalive_hours"` // [22]
-	SchoolHours    []int `json:"school_hours"`    // [12] 开学季任务（迁移自 school/cat 两条系统 crontab）
-	CatHours       []int `json:"cat_hours"`       // [1] 夜猫窗口 23-08 CST，01:00 窗口内补 1 次
+	CheckinHours           []int  `json:"checkin_hours"`            // [9,21]
+	TravelHours            []int  `json:"travel_hours"`             // [9,21]
+	ActivityHours          []int  `json:"activity_hours"`           // [10]
+	KeepaliveHours         []int  `json:"keepalive_hours"`          // [22]
+	KeepaliveRefreshWindow string `json:"keepalive_refresh_window"` // token 剩余有效期窗口，默认 168h
+	SchoolHours            []int  `json:"school_hours"`             // [12] 开学季任务（迁移自 school/cat 两条系统 crontab）
+	CatHours               []int  `json:"cat_hours"`                // [1] 夜猫窗口 23-08 CST，01:00 窗口内补 1 次
 	// CheckinEnabled/TravelEnabled/ActivityEnabled/KeepaliveEnabled/SchoolEnabled/CatEnabled
 	// 显式禁用开关（缺省 true）。
 	//
@@ -49,19 +53,20 @@ type Schedule struct {
 // ActivityReportCount 默认 5：领猫前置需 5 次对话，5 连发刷满 chat_5。
 func DefaultSchedule() Schedule {
 	return Schedule{
-		CheckinHours:        []int{9, 21},
-		TravelHours:         []int{9, 21},
-		ActivityHours:       []int{10},
-		KeepaliveHours:       []int{22},
-		SchoolHours:          []int{12},
-		CatHours:             []int{1},
-		CheckinEnabled:      true,
-		TravelEnabled:       true,
-		ActivityEnabled:     true,
-		KeepaliveEnabled:    true,
-		SchoolEnabled:       true,
-		CatEnabled:          true,
-		ActivityReportCount: 5, // 领猫前置需 5 次对话，5 连发刷满 chat_5
+		CheckinHours:           []int{9, 21},
+		TravelHours:            []int{9, 21},
+		ActivityHours:          []int{10},
+		KeepaliveHours:         []int{22},
+		KeepaliveRefreshWindow: "168h",
+		SchoolHours:            []int{12},
+		CatHours:               []int{1},
+		CheckinEnabled:         true,
+		TravelEnabled:          true,
+		ActivityEnabled:        true,
+		KeepaliveEnabled:       true,
+		SchoolEnabled:          true,
+		CatEnabled:             true,
+		ActivityReportCount:    5, // 领猫前置需 5 次对话，5 连发刷满 chat_5
 	}
 }
 
@@ -85,6 +90,13 @@ func (s *Schedule) Normalize() error {
 	}
 	if len(s.KeepaliveHours) == 0 {
 		s.KeepaliveHours = []int{22}
+	}
+	if s.KeepaliveRefreshWindow == "" {
+		s.KeepaliveRefreshWindow = "168h"
+	}
+	window, err := time.ParseDuration(s.KeepaliveRefreshWindow)
+	if err != nil || window <= 0 {
+		return fmt.Errorf("schedule.keepalive_refresh_window: must be a positive duration (default 168h)")
 	}
 	if len(s.SchoolHours) == 0 {
 		s.SchoolHours = []int{12}

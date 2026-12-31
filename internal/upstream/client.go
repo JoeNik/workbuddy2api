@@ -232,7 +232,7 @@ var accountFaultRule = errorRule{kind: ErrAccountFault, mode: matchFold, pattern
 //
 // 只在 400/404/413 请求级状态码上判（429+11115 概率极低且属限流语义优先，
 // 5xx 属服务端故障优先）——与 IsModelBlocked 的 400/404 口径同理。误判代价
-//（好 body 被归 prompt_too_long）：不罚号 + 不轮转 + 透传原文，客户端看到
+// （好 body 被归 prompt_too_long）：不罚号 + 不轮转 + 透传原文，客户端看到
 // 上游原文可自行排查，代价可控。
 var promptTooLongRule = errorRule{kind: ErrPromptTooLong, mode: matchFold, patterns: []string{
 	`"code":11115`,
@@ -267,7 +267,7 @@ const softRateResetPatternEN = `(?i)reset at (\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2
 // 错误风暴（429 轰炸）时尤甚。模式串均为纯常量，与 sanitize.go 的包级
 // 预编译先例保持一致。regexp 并发安全（匹配只读），无需额外锁。
 var (
-	reModelRateLimit = regexp.MustCompile(`"code"\s*:\s*"?` + modelRateLimitCode + `"?`)
+	reModelRateLimit  = regexp.MustCompile(`"code"\s*:\s*"?` + modelRateLimitCode + `"?`)
 	reSoftRateResetCN = regexp.MustCompile(softRateResetPatternCN)
 	reSoftRateResetEN = regexp.MustCompile(softRateResetPatternEN)
 )
@@ -535,6 +535,11 @@ func ParseRateReset(body string) (time.Time, bool) {
 //     ErrAccountFault 禁用语义不变），走不到本层。
 //  11. 内容策略/参数错误/其他 4xx —— 通用兜底。
 func Classify(status int, body string) ErrKind {
+	// A timed-out request can carry an old authentication envelope. Stop this
+	// request without counting it as a decision on the live session.
+	if status == http.StatusRequestTimeout {
+		return ErrNone
+	}
 	// 11102「该后端无此模型」须最先判：它是「模型在后端不存在」的确定性答复，语义比
 	// 计费/限流都更具体——若不先判，msg 里的 "service info not found" 虽不含余额词、
 	// 但可能被更宽的 4xx 兜底归为 ErrClient（只换号不避让），该坏号会留在池内反复被选中。
@@ -661,6 +666,12 @@ type Client struct {
 	// 见 global_models.go。按实例持有，测试新建 Client 即隔离。
 	globalModels fetchGlobalModelsCache
 
+	// refreshMu/refreshes 合并同一 Client 与 *auth.Auth 上重叠的 refresh 调用。
+	// refreshDelays 按完整会话摘要记录临时故障退避（与跨进程等待文件配合）。
+	refreshMu     sync.Mutex
+	refreshes     map[*auth.Auth]*refreshCall
+	refreshDelays map[string]refreshDelay
+
 	// SanitizeFingerprints 出站请求体黑名单指纹脱敏开关（默认 true；false 完全还原）。
 	SanitizeFingerprints bool
 
@@ -677,10 +688,12 @@ type Client struct {
 	// 仅当 auth.Auth.DeviceToken 为空时才取此值；两者皆空则不注入该头。
 	// 容器内无桌面端 Turing SDK，这是把外部（宿主/桌面端）生成的 token 注入的入口。
 	// 另见 DeviceTokenFile 缓存读取：宿主可把 token 落 /app/data/device_token 共用。
+	// 国内版 5.13.x 在 chat/billing/refresh/v3-config/模型探测/report 全路径校验该头。
 	DeviceToken string
 
 	// DeviceTokenFile 宿主落盘的 device token 文件路径（可选，空 = 不读文件）。
-	// 读取频率限 5 分钟一次缓存（见 device_token.go），>1KB 或读失败则忽略。
+	// 读取频率限 1 分钟一次缓存（见 device_token.go），>64KiB 或读失败则忽略；
+	// 支持裸 token 或 {"token":"..."} 封装。
 	// 解析优先级：auth.Auth.DeviceToken > DeviceToken（config）> DeviceTokenFile（文件）。
 	DeviceTokenFile string
 
@@ -935,23 +948,143 @@ const refreshIOTimeout = 30 * time.Second
 // 防止 NeedsRefresh 永假导致 token 永不刷新反而真过期失效。
 const refreshTokenExpiresInMax = 10 * 365 * 24 * time.Hour
 
+// refreshCall 是同一 *auth.Auth 上并发 refresh 调用共享的结果槽。
+type refreshCall struct {
+	done       chan struct{}
+	err        error
+	generation uint64
+	stale      bool
+}
+
+// RefreshResult describes one refresh attempt without exposing token values.
+type RefreshResult struct {
+	Generation uint64
+	Shared     bool // true when this caller joined another caller's in-flight attempt
+	Stale      bool // credentials changed while the attempt was in flight
+}
+
+// RefreshPersistenceError reports a rotated token that could not be durably committed.
+// The in-memory token is retained because the old refresh token may already be consumed.
+type RefreshPersistenceError struct{ Err error }
+
+func (e *RefreshPersistenceError) Error() string { return "refresh persistence failed" }
+func (e *RefreshPersistenceError) Unwrap() error { return e.Err }
+
+// SessionDeadError preserves the request generation on a refresh 12153 response.
+type SessionDeadError struct {
+	Generation uint64
+	Err        error
+}
+
+func (e *SessionDeadError) Error() string { return e.Err.Error() }
+func (e *SessionDeadError) Unwrap() error { return e.Err }
+
+func refreshResultClass(err error, stale bool) string {
+	if stale {
+		return "stale"
+	}
+	if err == nil {
+		return "ok"
+	}
+	var sessionDead *SessionDeadError
+	if errors.As(err, &sessionDead) {
+		return ErrSessionDead.String()
+	}
+	var ue *Error
+	if errors.As(err, &ue) {
+		return ue.Kind.String()
+	}
+	return "error"
+}
+
 // RefreshToken 刷新 access token；成功时更新 a 的字段（缺省值保留旧值），
-// 调用方负责 SaveAtomic。
+// 并在 single-flight 向等待者返回前完成原子落盘。
 //
 // 并发安全模型（两段式，缩小持锁窗口）：
-//   - 锁内仅做「读 refreshToken 快照」与「校验未变后写回新 token」两小段内存操作；
-//   - 网络 I/O（doJSON）在**锁外**执行，带 30s ctx 超时——避免上游 hang 时长时间
-//     独占 a.mu，阻塞同账号的 SaveAtomic / 其他刷新（issue:持锁 120s I/O）。
-//   - 写回前重新校验快照一致性：若锁外期间另一 goroutine 已完成刷新（refreshToken
-//     已变），本次结果直接采用（新 token 已生效），不再重复写回。
+//   - flight 锁只保护进行中的调用表；网络 I/O 不在全局锁或 a.mu 内执行；
+//   - Auth 锁内仅做「读 refreshToken 快照」与「校验未变后写回新 token」两小段操作；
+//   - 网络 I/O（doJSON）在锁外执行，带 30s ctx 超时；
+//   - 写回前重新校验快照一致性，避免覆盖已完成的并发凭证更新。
 func (c *Client) RefreshToken(a *auth.Auth) error {
-	// 第 1 段（锁内）：读快照。
-	a.Lock()
-	rtSnapshot := a.RefreshToken
-	atBefore := a.AccessToken
-	a.Unlock()
+	_, err := c.RefreshTokenResult(a)
+	return err
+}
+
+// RefreshTokenResult refreshes once and returns the request's credential generation.
+// Callers use Shared to avoid applying a single shared failure more than once.
+func (c *Client) RefreshTokenResult(a *auth.Auth) (RefreshResult, error) {
+	if a == nil {
+		return RefreshResult{}, fmt.Errorf("no auth for refresh")
+	}
+	c.refreshMu.Lock()
+	if c.refreshes == nil {
+		c.refreshes = make(map[*auth.Auth]*refreshCall)
+	}
+	if existing := c.refreshes[a]; existing != nil {
+		c.refreshMu.Unlock()
+		<-existing.done
+		return RefreshResult{Generation: existing.generation, Shared: true, Stale: existing.stale}, existing.err
+	}
+	call := &refreshCall{done: make(chan struct{})}
+	c.refreshes[a] = call
+	c.refreshMu.Unlock()
+
+	start := time.Now()
+	call.generation, call.stale, call.err = c.refreshToken(a)
+	log.Printf("[session] event=refresh_done uid8=%s realm=%s generation=%d result=%s duration_ms=%d",
+		logfmt.UID8(a.UID), a.Realm(), call.generation, refreshResultClass(call.err, call.stale), time.Since(start).Milliseconds())
+
+	c.refreshMu.Lock()
+	delete(c.refreshes, a)
+	close(call.done)
+	c.refreshMu.Unlock()
+	return RefreshResult{Generation: call.generation, Stale: call.stale}, call.err
+}
+
+func (c *Client) refreshToken(a *auth.Auth) (gen uint64, stale bool, err error) {
+	unlock, err := auth.WithRefreshLock(a.RefreshLockPath())
+	if err != nil {
+		return a.CredentialGeneration(), false, err
+	}
+	defer unlock()
+	beforeReload := a.CredentialGeneration()
+	reloaded, err := a.ReloadRefreshCredentials()
+	if err != nil {
+		return a.CredentialGeneration(), false, err
+	}
+	if reloaded {
+		// Another client/process already rotated the pair after this caller decided
+		// refresh was needed, or a previous in-memory rotation was just persisted.
+		// Adopt the durable result rather than immediately rotating the new
+		// one-time refresh token again. Do not gate this on ExpiresAt: older
+		// clients may omit expiresIn, and reusing the rotated pair is still safer
+		// than spending its one-time refresh token a second time.
+		afterReload := a.CredentialGeneration()
+		return afterReload, afterReload != beforeReload, nil
+	}
+
+	// Ensure there is a durable commit path before spending a potentially one-time RT.
+	if err := a.PrepareRefreshPersistence(); err != nil {
+		return a.CredentialGeneration(), false, err
+	}
+
+	// 第 1 段（锁内）：读快照（含完整 realm，供跨进程等待键与出站头一致）。
+	hdrSnapshot, generation := a.SnapshotForRefresh()
+	if hdrSnapshot == nil {
+		return 0, false, fmt.Errorf("no auth for refresh")
+	}
+	rtSnapshot := hdrSnapshot.RefreshToken
 	if strings.TrimSpace(rtSnapshot) == "" {
-		return fmt.Errorf("no refreshToken")
+		return generation, false, fmt.Errorf("no refreshToken")
+	}
+	key := refreshWaitKey(hdrSnapshot, false)
+	now := time.Now()
+	if err := c.pendingRefresh(key, now); err != nil {
+		return generation, false, err
+	}
+	shared, err := readSharedRefreshWait(a.RefreshLockPath(), hdrSnapshot, now)
+	if err != nil {
+		return generation, false, err
 	}
 
 	url := c.chatBase(a) + "/v2/plugin/auth/token/refresh"
@@ -959,70 +1092,62 @@ func (c *Client) RefreshToken(a *auth.Auth) error {
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, nil)
 	if err != nil {
-		return err
+		return generation, false, err
 	}
-	// RefreshHeaders 读取 a 的字段（domain/uid 等）注入请求头——需在锁内取快照值，
-	// 用一个显式逐字段拷贝的临时 auth 构造头（不拷贝 sync.Mutex，避免 vet copies-lock）。
-	a.Lock()
-	hdrSnapshot := auth.Auth{
-		AccessToken:  a.AccessToken,
-		RefreshToken: rtSnapshot,
-		ExpiresAt:    a.ExpiresAt,
-		Domain:       a.Domain,
-		UID:          a.UID,
-		EnterpriseID: a.EnterpriseID,
-		Nickname:     a.Nickname,
-		DeviceToken:  a.DeviceToken,
-	}
-	a.Unlock()
-	c.RefreshHeaders(req, &hdrSnapshot)
-
-	// 网络 I/O（锁外，30s 上限）。
-	data, err := c.doJSON(req)
-	if err != nil {
-		return err
-	}
-	var tok struct {
-		AccessToken  string `json:"accessToken"`
-		RefreshToken string `json:"refreshToken"`
-		ExpiresIn    int64  `json:"expiresIn"`
-		Domain       string `json:"domain"`
-	}
-	if err := json.Unmarshal(data, &tok); err != nil || tok.AccessToken == "" {
-		return fmt.Errorf("refresh_failed: no accessToken in response — re-login required")
+	c.RefreshHeaders(req, hdrSnapshot)
+	if err := shared.begin(hdrSnapshot); err != nil {
+		return generation, false, err
 	}
 
-	// 第 2 段（锁内）：校验快照一致后写回。
-	a.Lock()
-	defer a.Unlock()
-	// 写回守卫是 AND 语义：锁外期间另一刷新已完成 → 两 token 必同时变化（实测 R-D：
-	// refresh 响应 accessToken/refreshToken 总是一起 rotate，写回也同时写两个），AND
-	// 即「并发刷新已完成」判据；AND 与 OR 在真实形态下等价。唯 OR 会额外放弃的
-	// 「只有单 token 变化」（如手工只改 auth 文件一个字段）不构成放弃条件——本次
-	// 结果覆盖手工编辑。
-	if a.AccessToken != atBefore && a.RefreshToken != rtSnapshot {
-		// 锁外期间另一 goroutine 已完成刷新：新 token 已生效，本次结果不必再写
-		// （实测 R-E：服务端无 rotation 撤销，并发双刷新拿到的两个新 token 都有效，
-		// 后写覆盖先写二者等价可用；提前返回避免无意义覆盖与 ExpiresAt 抖动）。
-		return nil
+	gen, stale, err = func() (uint64, bool, error) {
+		// 网络 I/O（锁外，30s 上限）。
+		data, err := c.doJSON(req)
+		if err != nil {
+			if !a.IfCredentialGeneration(generation, func() {}) {
+				return generation, true, err
+			}
+			var ue *Error
+			if errors.As(err, &ue) && ue.Kind == ErrSessionDead {
+				return generation, false, &SessionDeadError{Generation: generation, Err: err}
+			}
+			return generation, false, err
+		}
+		var tok struct {
+			AccessToken  string `json:"accessToken"`
+			RefreshToken string `json:"refreshToken"`
+			ExpiresIn    int64  `json:"expiresIn"`
+			Domain       string `json:"domain"`
+		}
+		if err := json.Unmarshal(data, &tok); err != nil || tok.AccessToken == "" {
+			if !a.IfCredentialGeneration(generation, func() {}) {
+				return generation, true, fmt.Errorf("refresh_failed: stale response without accessToken")
+			}
+			return generation, false, fmt.Errorf("refresh_failed: no accessToken in response — re-login required")
+		}
+
+		// 提交时再次验证发起请求的凭证代际；认证提交和文件写入必须作为一个 Auth 临界区。
+		newExpiry := int64(0)
+		if tok.ExpiresIn > 0 && time.Duration(tok.ExpiresIn)*time.Second < refreshTokenExpiresInMax {
+			newExpiry = time.Now().Add(time.Duration(tok.ExpiresIn) * time.Second).Unix()
+		}
+		committed, err := a.CommitRefreshIfCurrent(generation, tok.AccessToken, tok.RefreshToken, tok.Domain, newExpiry)
+		if !committed {
+			return generation, true, nil
+		}
+		if err != nil {
+			return a.CredentialGeneration(), false, &RefreshPersistenceError{Err: err}
+		}
+		return a.CredentialGeneration(), false, nil
+	}()
+	finishNow := time.Now()
+	err = c.finishRefreshAfter(key, finishNow, err, shared.previous)
+	if saveErr := shared.finish(hdrSnapshot, finishNow, err); saveErr != nil {
+		log.Printf("WARN: [upstream] could not finalize token refresh wait")
+		if err == nil {
+			return gen, stale, saveErr
+		}
 	}
-	a.AccessToken = tok.AccessToken
-	if tok.RefreshToken != "" {
-		a.RefreshToken = tok.RefreshToken
-	}
-	if tok.Domain != "" {
-		a.Domain = tok.Domain
-	}
-	// preserveExpiry：响应缺 expiresIn 时保留旧过期时间，避免刷新风暴。
-	// 实测 R-D 响应恒带 expiresIn=5184000（60d）——缺省分支仅为防御，保留旧值
-	// 避免过期判定漂移。同理，超过 10 年的 expiresIn 按脏值处理保留旧值：
-	// 实测 JWT exp-iat 与 expiresIn 严格自洽（R-F），超量级值只会是上游脏数据，
-	// 照写会把 ExpiresAt 推到荒谬未来 → NeedsRefresh 永假 → token 永不刷新
-	// 反而真过期失效。
-	if tok.ExpiresIn > 0 && time.Duration(tok.ExpiresIn)*time.Second < refreshTokenExpiresInMax {
-		a.ExpiresAt = time.Now().Add(time.Duration(tok.ExpiresIn) * time.Second).Unix()
-	}
-	return nil
+	return gen, stale, err
 }
 
 // 路径常量：CN 与 global 共用的 chat 出站路径（/v2 单路径）。
@@ -1100,8 +1225,8 @@ func (c *Client) ChatStreamContext(ctx context.Context, a *auth.Auth, body []byt
 				return nil, 0, nil, fmt.Errorf("read body: %w", rerr)
 			}
 			kind := Classify(resp.StatusCode, string(raw))
-			log.Printf("WARN: [upstream] chat_stream acct=%s: upstream %d %s body=%s",
-				logfmt.Label(a.UID, a.Nickname), resp.StatusCode, kind, truncate(string(raw), 200))
+			log.Printf("WARN: [upstream] chat_stream acct=%s: upstream %d %s",
+				logfmt.Label(a.UID, a.Nickname), resp.StatusCode, kind)
 			// ≥400 直接返回（#119 后 global 单路径 /v2，chat 层无 fallback 链；billing 层的
 			// 404 fallback 独立存在，语义不受影响）。
 			// 分类一次、随 Kind 信封返回（含 Retry-After 头解析，P1-2）：

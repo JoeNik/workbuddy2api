@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"encoding/json"
 	"io"
 	"log"
 	"os"
@@ -8,6 +9,36 @@ import (
 	"strings"
 	"testing"
 )
+
+func TestCredentialGenerationChangesOnlyWhenCredentialsChange(t *testing.T) {
+	a := &Auth{AccessToken: "at-1", RefreshToken: "rt-1"}
+	initial := a.CredentialGeneration()
+
+	a.ReplaceCredentials("at-1", "rt-1")
+	if got := a.CredentialGeneration(); got != initial {
+		t.Fatalf("generation changed for identical credentials: got %d want %d", got, initial)
+	}
+
+	a.ReplaceCredentials("at-2", "rt-2")
+	if got := a.CredentialGeneration(); got == initial {
+		t.Fatal("generation did not change after credentials were replaced")
+	}
+}
+
+func TestCommitRefreshAdvancesGenerationOnExpiryExtension(t *testing.T) {
+	a := &Auth{AccessToken: "at", RefreshToken: "rt", ExpiresAt: 100, UID: "u1"}
+	generation := a.CredentialGeneration()
+	committed, err := a.CommitRefreshIfCurrent(generation, "at", "rt", "", 200)
+	if err != nil || !committed {
+		t.Fatalf("commit: committed=%v err=%v", committed, err)
+	}
+	if a.ExpiresAt != 200 {
+		t.Fatalf("expiry = %d, want 200", a.ExpiresAt)
+	}
+	if got := a.CredentialGeneration(); got == generation {
+		t.Fatal("generation did not advance when expiry was extended")
+	}
+}
 
 func TestParseNested(t *testing.T) {
 	raw := []byte(`{"auth":{"accessToken":"at","refreshToken":"rt","expiresAt":1753600000,"domain":""},"account":{"uid":"u1","enterpriseId":"e1","nickname":"n1"}}`)
@@ -28,6 +59,53 @@ func TestParseFlat(t *testing.T) {
 	sa, err := Parse(raw)
 	if err != nil || sa.UID != "u2" || sa.AccessToken != "at" {
 		t.Fatalf("flat: %+v %v", sa, err)
+	}
+}
+
+func TestParseAuthFileExpiryFormats(t *testing.T) {
+	for _, tc := range []struct {
+		name, stamp string
+		want        int64
+	}{
+		{"seconds", "1600000000", 1600000000},
+		{"milliseconds", "1600000000999", 1600000000},
+		{"quoted_seconds", `"1600000000"`, 1600000000},
+		{"quoted_milliseconds", `" 1600000000999 "`, 1600000000},
+		{"integral_decimal", "1600000000.000", 1600000000},
+		{"integral_decimal_ms", "1600000000999.0", 1600000000},
+		{"null", "null", 0},
+		{"negative_integer", "-1", 0},
+		{"out_of_range_integer", "253402300800", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, raw := range []string{
+				`{"uid":"fixture","accessToken":"at","expiresAt":` + tc.stamp + `}`,
+				`{"account":{"uid":"fixture"},"auth":{"accessToken":"at","expiresAt":` + tc.stamp + `}}`,
+			} {
+				a, err := Parse([]byte(raw))
+				if err != nil {
+					t.Fatalf("parse expiry: %v", err)
+				}
+				if a.ExpiresAt != tc.want || !a.NeedsRefresh(0) {
+					t.Fatalf("expiry = %d, want %d and due for refresh", a.ExpiresAt, tc.want)
+				}
+			}
+		})
+	}
+}
+
+func TestParseRejectsAmbiguousAuthFileExpiry(t *testing.T) {
+	for _, field := range []string{
+		`"expiresAt":1600000000.00000001`,
+		`"expiresAt":1.6e9`,
+		`"expiresAt":"1600000000.0"`,
+		`"expiresAt":""`,
+		`"expiresAt":true`,
+		`"expiresAt":1600000000,"expiresAt":"1700000000"`,
+	} {
+		if _, err := Parse([]byte(`{"uid":"fixture","accessToken":"at",` + field + `}`)); err == nil {
+			t.Errorf("accepted invalid or ambiguous expiry %s", field)
+		}
 	}
 }
 
@@ -58,6 +136,52 @@ func TestSaveAtomicRoundtrip(t *testing.T) {
 	}
 	if b.AccessToken != "at" || b.UID != "u1" || b.EnterpriseID != "e1" {
 		t.Errorf("roundtrip: %+v", b)
+	}
+}
+
+func TestSaveAtomicPreservesUnknownAuthFields(t *testing.T) {
+	dir := t.TempDir()
+	fp := filepath.Join(dir, "workbuddy-merge.json")
+	raw := `{
+  "auth": {"accessToken": "old-at", "refreshToken": "old-rt", "expiresAt": 1, "domain": "www.codebuddy.cn", "realm": "cn", "refreshSucceededAt": 12345},
+  "account": {"uid": "u-merge", "enterpriseId": "e1", "nickname": "disk-nick", "extraAccount": true},
+  "plugin_extension": {"enabled": true},
+  "credit_reserve": 5,
+  "device_token": "fixture-device"
+}`
+	if err := os.WriteFile(fp, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a, err := Parse([]byte(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.FilePath = fp
+	a.ReplaceCredentials("new-at", "new-rt")
+	if err := a.SaveAtomic(); err != nil {
+		t.Fatalf("save: %v", err)
+	}
+	out, err := os.ReadFile(fp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(out, &doc); err != nil {
+		t.Fatalf("decode saved file: %v", err)
+	}
+	authObj, _ := doc["auth"].(map[string]any)
+	if authObj["accessToken"] != "new-at" || authObj["refreshToken"] != "new-rt" {
+		t.Fatalf("credentials not updated: %+v", authObj)
+	}
+	if authObj["refreshSucceededAt"] != float64(12345) {
+		t.Errorf("unknown auth field lost: %+v", authObj)
+	}
+	if doc["plugin_extension"] == nil || doc["credit_reserve"] != float64(5) || doc["device_token"] != "fixture-device" {
+		t.Errorf("top-level extension fields lost: %+v", doc)
+	}
+	account, _ := doc["account"].(map[string]any)
+	if account["nickname"] != "disk-nick" || account["extraAccount"] != true {
+		t.Errorf("disk account metadata overwritten: %+v", account)
 	}
 }
 

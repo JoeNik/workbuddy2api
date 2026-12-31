@@ -22,6 +22,7 @@
     "keepalive_hours": [
       22
     ],
+    "keepalive_refresh_window": "168h",
     "school_hours": [
       12
     ],

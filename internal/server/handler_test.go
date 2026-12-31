@@ -1043,21 +1043,95 @@ func TestChatAllUnavailableReturns503(t *testing.T) {
 	}
 }
 
+func TestChatStaleSessionDeadDoesNotPenalizeReplacement(t *testing.T) {
+	p := testPoolWith(&auth.Auth{UID: "u1", AccessToken: "old-access", RefreshToken: "old-refresh", ExpiresAt: 9999999999})
+	a := p.AuthByUID("u1")
+	entered := make(chan struct{}, 1)
+	release := make(chan struct{})
+	h := NewHandler(Config{
+		Pool: p,
+		Upstream: newFakeUpstream(t, func(string) (int, string, bool) {
+			entered <- struct{}{}
+			<-release
+			return 401, `{"code":12153,"msg":"Offline user session not found"}`, false
+		}),
+	})
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"glm-5.2","messages":[]}`))
+	done := make(chan struct{})
+	go func() {
+		h.ServeHTTP(rec, req)
+		close(done)
+	}()
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("mock chat did not reach the blocked response")
+	}
+	a.ReplaceCredentials("new-access", "new-refresh")
+	close(release)
+	<-done
+
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status=%d want %d", rec.Code, http.StatusServiceUnavailable)
+	}
+	st, _ := p.Status("u1")
+	if st.Disabled {
+		t.Fatalf("stale 12153 disabled replacement account: %+v", st)
+	}
+}
+
+func TestChatStaleAccountFaultDoesNotDisableReplacement(t *testing.T) {
+	p := testPoolWith(&auth.Auth{UID: "u1", AccessToken: "old-access", RefreshToken: "old-refresh", ExpiresAt: 9999999999})
+	a := p.AuthByUID("u1")
+	entered := make(chan struct{}, 1)
+	release := make(chan struct{})
+	h := NewHandler(Config{
+		Pool: p,
+		Upstream: newFakeUpstream(t, func(string) (int, string, bool) {
+			entered <- struct{}{}
+			<-release
+			return 403, `{"error":{"data":{"code":11140,"msg":"request illegal"}}}`, false
+		}),
+	})
+	rec := httptest.NewRecorder()
+	done := make(chan struct{})
+	go func() {
+		h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"glm-5.2","messages":[]}`)))
+		close(done)
+	}()
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("mock chat did not reach the blocked response")
+	}
+	a.ReplaceCredentials("new-access", "new-refresh")
+	close(release)
+	<-done
+
+	st, _ := p.Status("u1")
+	if st.Disabled {
+		t.Fatalf("stale 11140 disabled replacement credentials: %+v", st)
+	}
+}
+
 func TestChatSessionDeadDisables(t *testing.T) {
 	up := newFakeUpstream(t, func(authz string) (int, string, bool) {
 		return 401, `{"code":12153,"msg":"Offline user session not found"}`, false
 	})
 	p := testPoolWith(&auth.Auth{UID: "u1", AccessToken: "at1", ExpiresAt: 9999999999})
 	h := NewHandler(Config{Pool: p, Upstream: up})
-	req := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"glm-5.2","messages":[]}`))
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
-	if rec.Code != 503 {
-		t.Errorf("code=%d", rec.Code)
-	}
-	st, _ := p.Status("u1")
-	if !st.Disabled {
-		t.Errorf("account should be disabled: %+v", st)
+	for attempt := 0; attempt < pool.SessionDeadThreshold(); attempt++ {
+		req := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"glm-5.2","messages":[]}`))
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != 503 {
+			t.Errorf("attempt %d code=%d", attempt+1, rec.Code)
+		}
+		st, _ := p.Status("u1")
+		if disabled := attempt+1 == pool.SessionDeadThreshold(); st.Disabled != disabled {
+			t.Errorf("attempt %d disabled=%v want %v: %+v", attempt+1, st.Disabled, disabled, st)
+		}
 	}
 }
 
@@ -2425,7 +2499,7 @@ func TestContentBlockedCustomIgnoresActiveDegrade(t *testing.T) {
 }
 
 // TestStaleSnapshotBoundedByPickGate 粘性快照陈旧被 Pick 闸兜底的契约锚
-//（pr134-watchlist-analysis.md #10）：
+// （pr134-watchlist-analysis.md #10）：
 // session.ResolveForModel 在取任何锁之前拿 pool 可用性快照——若快照后、Pick 前
 // 粘性号 A 被冷却（快照陈旧判 available），Session 层仍会返回 A 作为建议 uid；
 // 但真正的可用性权威闸是 handler 的 Pool.PickByUIDForModel（锁内新鲜判定

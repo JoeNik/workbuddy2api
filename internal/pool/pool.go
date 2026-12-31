@@ -3,6 +3,7 @@
 package pool
 
 import (
+	"log"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -12,10 +13,11 @@ import (
 )
 
 type Pool struct {
-	mu      sync.RWMutex
-	byUID   map[string]*entry
-	stateFp string
-	dirty   atomic.Bool // 内存有变更待落盘
+	mu          sync.RWMutex
+	byUID       map[string]*entry
+	quarantined map[string]*entry // 回滚隔离：保留状态但不再提供凭证
+	stateFp     string
+	dirty       atomic.Bool // 内存有变更待落盘
 	// store 池状态快照镜像（redisstore.Store）；nil = 无需镜像（未配置 Redis / Noop 之外也可能 nil）。
 	// SaveState/LoadState 经它接线，与本地 state.json 并存作启动恢复备份。
 	store StoreSnapshotter
@@ -76,6 +78,7 @@ type Pool struct {
 func New(stateFp string) *Pool {
 	p := &Pool{
 		byUID:              map[string]*entry{},
+		quarantined:        map[string]*entry{},
 		stateFp:            stateFp,
 		breakerThreshold:   defaultBreakerThreshold,
 		breakerCooldown:    defaultBreakerCooldown,
@@ -283,6 +286,9 @@ func (p *Pool) SyncToDir(auths []*auth.Auth) {
 	defer p.mu.Unlock()
 	seen := make(map[string]bool, len(auths))
 	for _, a := range auths {
+		if a == nil {
+			continue
+		}
 		seen[a.UID] = true
 		p.upsertLocked(a)
 	}
@@ -290,6 +296,12 @@ func (p *Pool) SyncToDir(auths []*auth.Auth) {
 	for uid := range p.byUID {
 		if !seen[uid] {
 			delete(p.byUID, uid)
+			changed = true
+		}
+	}
+	for uid := range p.quarantined {
+		if !seen[uid] {
+			delete(p.quarantined, uid)
 			changed = true
 		}
 	}
@@ -301,9 +313,83 @@ func (p *Pool) SyncToDir(auths []*auth.Auth) {
 // upsertLocked 更新或插入单个账号；已存在则只换凭证、保留 credits/cooling 状态。
 // 调用方必须已持有 p.mu；Add 与 SyncToDir 共用此 upsert 逻辑。
 func (p *Pool) upsertLocked(a *auth.Auth) {
-	if e, ok := p.byUID[a.UID]; ok {
-		e.a = a // 保留 credits/cooling 状态
+	if a == nil {
 		return
 	}
-	p.byUID[a.UID] = &entry{a: a}
+	now := time.Now()
+	e := p.byUID[a.UID]
+	if e == nil {
+		e = p.quarantined[a.UID]
+	}
+	if e == nil {
+		e = &entry{}
+	}
+	if e.a != nil && e.a != a {
+		if e.a.HasPendingPersistence() && a.ExpiresAtValue() <= e.a.ExpiresAtValue() {
+			// The live Auth holds a rotated pair that has not reached disk yet;
+			// a directory rescan parsed the stale on-disk copy and must not replace it.
+			return
+		}
+		// 企业/域切换代表另一个计费归属，旧会话的失败计数与续期水位不继承。
+		if e.a.EnterpriseID != "" && (e.a.EnterpriseID != a.EnterpriseID || e.a.Realm() != a.Realm()) {
+			if !e.disabled {
+				e.sessionDeadFails = 0
+			}
+			e.refreshAt = nil
+			p.dirty.Store(true)
+		}
+		succeededAt := a.RefreshSucceededAtValue()
+		if e.olderRefresh(succeededAt) {
+			// 磁盘文件回到了旧一代凭证：旧 RT 可能已被消费，暂停该账号直到文件恢复。
+			p.quarantineLocked(e)
+			log.Printf("WARN: [watch] 账号文件的成功续期时间早于本地记录，已暂停该账号，请核对账号目录")
+			return
+		}
+		p.observeRefreshLocked(e, succeededAt, a.ExpiresAtValue(), now)
+		if e.a == a {
+			return
+		}
+		oldAccess, oldRefresh := e.a.CredentialTokens()
+		newAccess, newRefresh := a.CredentialTokens()
+		if oldAccess == newAccess && oldRefresh == newRefresh {
+			// Directory rescans create fresh parsed Auth values. Keep the live identity
+			// when credentials are unchanged so in-flight generation guards remain valid.
+			e.a.AdoptLoadedMetadata(a)
+			return
+		}
+		delete(p.quarantined, a.UID)
+		p.byUID[a.UID] = e
+		a.MarkCredentialsChanged()
+		e.a = a // 保留 credits/cooling 状态
+		p.dirty.Store(true)
+		return
+	}
+	if e.a == a {
+		return
+	}
+	// 新账号或从隔离区恢复（e.a 为 nil 或仅含 UID 的占位凭证）。
+	succeededAt := a.RefreshSucceededAtValue()
+	if e.olderRefresh(succeededAt) {
+		p.quarantineLocked(e)
+		return
+	}
+	if e.refreshAt == nil && !e.disabled && e.sessionDeadFails > 0 && succeededAt == 0 {
+		// 旧快照没有记录失败对应的续期时间。首次只补齐基线，留下原有计数。
+		p.dirty.Store(true)
+	}
+	p.observeRefreshLocked(e, succeededAt, a.ExpiresAtValue(), now)
+	if e.refreshAt == nil && succeededAt == 0 {
+		zero := int64(0)
+		e.refreshAt = &zero
+	}
+	_, wasQuarantined := p.quarantined[a.UID]
+	delete(p.quarantined, a.UID)
+	if e.a != nil && (e.a.AccessToken != "" || e.a.RefreshToken != "") {
+		a.MarkCredentialsChanged()
+	}
+	e.a = a
+	p.byUID[a.UID] = e
+	if wasQuarantined || succeededAt > 0 {
+		p.dirty.Store(true)
+	}
 }

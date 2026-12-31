@@ -218,11 +218,11 @@ func (c *Client) billingUA(a *auth.Auth) string {
 // resolveDeviceToken 解析本次请求的 X-Device-Token 取值。
 // 优先级：auth.Auth.DeviceToken（每号）> Client.DeviceToken（config 全局）> 文件兜底。
 // 三者皆空/读失败则返回空串（调用方不注入该头，优雅降级）。
-// 为什么不放进 CommonHeaders：鉴权/刷新类头（refresh / FetchModels）给设备 token
-// 无意义且可能被上游风控误判为异常客户端；只在 chat/billing 业务请求注入。
+// 国内版 5.13.x 在 chat / billing / refresh / /v3/config / 模型探测 / report 等
+// 全部 RPC 路径都校验该头，缺失会 401/12153，因此注入放在 CommonHeaders。
 func (c *Client) resolveDeviceToken(a *auth.Auth) string {
-	if a != nil && a.DeviceToken != "" {
-		return a.DeviceToken
+	if tok := a.DeviceTokenValue(); tok != "" {
+		return tok
 	}
 	if c != nil && c.DeviceToken != "" {
 		return c.DeviceToken
@@ -234,9 +234,12 @@ func (c *Client) resolveDeviceToken(a *auth.Auth) string {
 }
 
 // injectDeviceToken 在 req 注入 X-Device-Token 头（仅当取到非空 token）。
+// 与官方客户端一致：带设备令牌时不同时发送 X-Machine-ID / X-Session-ID。
 func (c *Client) injectDeviceToken(req *http.Request, a *auth.Auth) {
 	if tok := c.resolveDeviceToken(a); tok != "" {
 		req.Header.Set("X-Device-Token", tok)
+		req.Header.Del("X-Machine-ID")
+		req.Header.Del("X-Session-ID")
 	}
 }
 
@@ -283,6 +286,9 @@ func (c *Client) CommonHeaders(req *http.Request, a *auth.Auth) {
 	// **body** 里（machineId / sessionId 字段），不是头。旧实现按 uid 派生两个 36 hex
 	// 塞进头里，是纯粹的网关自造指纹。
 	req.Header.Set("User-Agent", c.rpcUAFor(a))
+	// 设备风控头：国内版 5.13.x 在 refresh / v3-config / 模型探测 / report 等
+	// RPC 路径同样校验，缺失会 401/12153。空 token 不注入（优雅降级）。
+	c.injectDeviceToken(req, a)
 }
 
 // acceptLanguageFor 返回 Accept-Language。
@@ -711,7 +717,8 @@ func (c *Client) RefreshHeaders(req *http.Request, a *auth.Auth) {
 	c.CommonHeaders(req, a)
 	// Accept 用客户端值（与 CommonHeaders 同值，显式重申以免将来 CommonHeaders 收窄）。
 	req.Header.Set("Accept", "application/json, text/plain, */*")
-	req.Header.Set("X-Refresh-Token", a.RefreshToken)
+	_, refreshToken := a.CredentialTokens()
+	req.Header.Set("X-Refresh-Token", refreshToken)
 	if a.EnterpriseID != "" {
 		req.Header.Set("X-Enterprise-Id", a.EnterpriseID)
 	}

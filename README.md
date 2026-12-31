@@ -95,11 +95,21 @@ WorkBuddy2API 是一个自托管的 **OpenAI 兼容上游网关**，将 ```CodeB
 - **签到**（09 / 21 点）— 每日签到 + 余额查询，余额恢复自动解冻冷却账号
 - **活跃地图**（10 点）— 对话事件连发上报点亮活跃地图与连登天数、解锁领养前置，补签卡保连登、连登档位兑换 + 抽奖、礼包/补偿领取，回读 streak 自检
 - **猫猫旅行**（09 / 21 点）— 独立排程：领养 / 派出 / 领奖闭环推进
-- **token 保活**（22 点）— 全账号刷新 token，session 失效连续 3 次才禁用
+- **token 保活**（22 点）— 只刷新未来 168h 内到期、已过期或缺少 expiry 的账号；手动调用 `Scheduler.RunKeepaliveNow()` 仍会全量刷新，session 失效连续 3 次才禁用
 - **开学季任务**（12 点）— 任务点亮 + claim + 自动抽空抽奖余额，活动下线时自动跳过
 - **夜猫子任务**（01 点）— 夜猫窗口（23:00–08:00 CST）内补一次 black_cat 任务
 
-六类任务独立排程、独立开关（`schedule.*_enabled`），互不影响。
+六类任务独立排程、独立开关（`schedule.*_enabled`），互不影响。计划保活窗口由 `schedule.keepalive_refresh_window` 配置，默认 `168h`（7 天）；设为正数时仅在下次 22 点排程刷新窗口内到期、已经过期或没有 expiry 的 token。该窗口不改变临期 chat / 签到触发的按需刷新。
+
+若要调整窗口，在 `config.json` 的 `schedule` 对象中设置 Go duration 字符串，例如：
+
+```json
+"schedule": {
+  "keepalive_refresh_window": "240h"
+}
+```
+
+空值回落到 `168h`；格式非法、零或负数会阻止启动。手动全量保活的代码入口为 `Scheduler.RunKeepaliveNow()`，不读取该窗口配置。
 
 ### 双域适配
 
@@ -229,6 +239,16 @@ PID 写入 `wb2api.pid`，标准输出与错误日志分别写入 `data/server.o
 
 添加账号可使用配套管理面板，或在 Git Bash 中运行现有 `login.sh`（它还负责 CN
 首次签到以及 Global 注册地区/trial 流程；不建议只手工调用 `login.exe` 后跳过这些步骤）。
+
+### 会话诊断日志
+
+网关以结构化 `[session] event=...` 行记录 refresh 完成和按 generation 忽略的迟到错误；事件包含截短 UID、realm、generation、结果及耗时，不记录 token 或完整响应 body。遇到 refresh/session 异常时，从首次异常之前开始采集，到池状态发生变化之后停止：
+
+```bash
+docker compose logs --since 2h --timestamps wb2api > session-diagnostics.log
+```
+
+本 Compose 服务名为 `wb2api`。分享日志前检查宿主机名、IP、昵称和无关账号信息，并按组织要求清理文件。`[session]` 生命周期事件不记录凭证或完整响应 body；其他任务日志可能包含上游错误摘要。不要把 `auths/` 或含完整账号状态的 `data/state.json` 一并发出，分享前逐行检查日志；诊断事件也不能单独证明上游为何拒绝 session。
 
 ### 验证
 

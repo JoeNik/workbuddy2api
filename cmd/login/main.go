@@ -31,6 +31,7 @@ import (
 	"time"
 
 	auth2 "workbuddy2api/internal/auth"
+	"workbuddy2api/internal/upstream"
 )
 
 // 上游常量：CN → copilot.tencent.com（Origin 为 codebuddy.cn）；global → www.workbuddy.ai
@@ -70,6 +71,60 @@ func commonHeaders(origin string) func(*http.Request) {
 		req.Header.Set("Origin", origin)
 		req.Header.Set("Referer", origin+"/")
 		req.Header.Set("User-Agent", clientUA)
+	}
+}
+
+// loginDeviceToken 解析登录链路使用的 X-Device-Token；国际版默认不带。
+//
+// 来源优先级：
+//
+//	CODEBUDDY_LOGIN_DEVICE_TOKEN      显式原始 token
+//	CODEBUDDY_LOGIN_DEVICE_TOKEN_FILE 显式文件（裸 token 或 {"token":"..."}）
+//	WB2A_DEVICE_TOKEN_FILE            与服务端共用
+//	WORKBUDDY_DEVICE_TOKEN_FILE       桌面端/社区约定
+//	WB2A_DEVICE_TOKEN                 与服务端共用
+//	WORKBUDDY_DEVICE_TOKEN            桌面端/社区约定
+//
+// 国内版 5.13.x 的 auth/state、auth/token、login/account 均校验该头；
+// 缺失会 401/12153。文件读取复用 upstream 的 64KiB/1 分钟缓存/可见 ASCII 校验。
+func loginDeviceToken(realm string) string {
+	if realm == realmGlobal {
+		return ""
+	}
+	if v := strings.TrimSpace(os.Getenv("CODEBUDDY_LOGIN_DEVICE_TOKEN")); upstream.ValidDeviceToken(v) {
+		return v
+	}
+	for _, key := range []string{
+		"CODEBUDDY_LOGIN_DEVICE_TOKEN_FILE",
+		"WB2A_DEVICE_TOKEN_FILE",
+		"WORKBUDDY_DEVICE_TOKEN_FILE",
+	} {
+		if p := strings.TrimSpace(os.Getenv(key)); p != "" {
+			if v := upstream.ReadDeviceTokenFile(p); v != "" {
+				return v
+			}
+		}
+	}
+	for _, key := range []string{"WB2A_DEVICE_TOKEN", "WORKBUDDY_DEVICE_TOKEN"} {
+		if v := strings.TrimSpace(os.Getenv(key)); upstream.ValidDeviceToken(v) {
+			return v
+		}
+	}
+	return ""
+}
+
+// loginHeaders 在 commonHeaders 之上注入设备令牌（仅当取到非空 token）。
+func loginHeaders(origin, realm string) func(*http.Request) {
+	base := commonHeaders(origin)
+	tok := loginDeviceToken(realm)
+	if tok == "" {
+		return base
+	}
+	return func(req *http.Request) {
+		base(req)
+		req.Header.Set("X-Device-Token", tok)
+		req.Header.Del("X-Machine-ID")
+		req.Header.Del("X-Session-ID")
 	}
 }
 
@@ -209,7 +264,7 @@ func validateRealmMatch(stateRealm, cliRealm string) error {
 // state 落盘（带 realm），stdout 打印 authURL。out 接 stdout；stateFile 为落盘路径
 // （可注入临时文件便于测试）。空 realm 视为缺省（调用方已归一）。
 func runURL(base, origin, realm, statePath string, client *http.Client, out io.Writer) {
-	headers := commonHeaders(origin)
+	headers := loginHeaders(origin, realm)
 	data, _, err := doJSON(client, http.MethodPost, base+"/v2/plugin/auth/state?platform=CLI", headers, bytes.NewReader([]byte("{}")))
 	if err != nil {
 		fatal("auth state failed: %v", err)
@@ -244,7 +299,7 @@ func runPoll(base, origin, realm, statePath string, client *http.Client, out io.
 	if err := validateRealmMatch(ls.Realm, realm); err != nil {
 		fatal("%v", err)
 	}
-	headers := commonHeaders(origin)
+	headers := loginHeaders(origin, realm)
 	// handlePollLogin：auth/token 是权威登录状态端点，
 	// pending 时业务 code 非 0（"login ing"），完成时 code=0 + token bundle
 	tokRaw, status, errTok := doJSON(client, http.MethodGet, base+"/v2/plugin/auth/token?state="+ls.State, headers, nil)
@@ -263,6 +318,7 @@ func runPoll(base, origin, realm, statePath string, client *http.Client, out io.
 	if err := json.Unmarshal(tokRaw, &tok); err != nil || tok.AccessToken == "" {
 		fatal("登录未完成（waiting for login）。请确认已在浏览器完成登录再按 y")
 	}
+	receivedAt := time.Now().Unix()
 	// login/account 拿 uid/nickname（带 Bearer）
 	var acct struct {
 		UID          string `json:"uid"`
@@ -276,7 +332,9 @@ func runPoll(base, origin, realm, statePath string, client *http.Client, out io.
 	if acctRaw, _, errAcct := doJSON(client, http.MethodGet, base+"/v2/plugin/login/account?state="+ls.State, acctHeaders, nil); errAcct == nil {
 		_ = json.Unmarshal(acctRaw, &acct)
 	}
-	oraw, _ := json.Marshal(buildLoginOutput(tok, realm, acct))
+	output := buildLoginOutput(tok, realm, acct)
+	output["refresh_succeeded_at"] = receivedAt
+	oraw, _ := json.Marshal(output)
 	fmt.Fprintln(out, string(oraw))
 	os.Remove(statePath)
 }
@@ -333,7 +391,12 @@ func main() {
 		realm := promptRealm(os.Stdin, os.Stderr)
 		fmt.Println(realm)
 
+	case "token":
+		// 输出当前登录链路使用的设备令牌（空 = 不注入），供 login.sh 的首次签到复用。
+		// 国际版恒为空。
+		fmt.Println(loginDeviceToken(realm))
+
 	default:
-		fatal("unknown subcommand %q (want url|poll|realm)", rest[0])
+		fatal("unknown subcommand %q (want url|poll|realm|token)", rest[0])
 	}
 }

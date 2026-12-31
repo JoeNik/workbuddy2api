@@ -58,6 +58,8 @@ if [[ -z "$REALM" ]]; then
     fi
 fi
 # global 时跳过 CN 签到、auth 文件写 realm=global（见下方签到分支）
+# 设备令牌：国内版首次签到（billing）同样需要 X-Device-Token；国际版为空。
+DEVICE_TOKEN=$("$LOGIN_BIN" "--realm=$REALM" token 2>/dev/null || true)
 
 echo "============================================================"
 echo "  WorkBuddy OAuth 登录"
@@ -102,6 +104,7 @@ DOMAIN=$(echo "$RESULT" | python3 -c "import json,sys; print(json.load(sys.stdin
 USER_ID=$(echo "$RESULT" | python3 -c "import json,sys; print(json.load(sys.stdin).get('uid',''))")
 ENT_ID=$(echo "$RESULT" | python3 -c "import json,sys; print(json.load(sys.stdin).get('enterprise_id',''))")
 NICKNAME=$(echo "$RESULT" | python3 -c "import json,sys; print(json.load(sys.stdin).get('nickname',''))")
+REFRESH_SUCCEEDED_AT=$(echo "$RESULT" | python3 -c "import json,sys; print(json.load(sys.stdin).get('refresh_succeeded_at',''))")
 
 if [[ -z "$USER_ID" ]]; then
     echo "无法获取 uid，请检查 token 是否有效"
@@ -122,6 +125,7 @@ WB2A_LOGIN_TOKEN="$TOKEN" \
 WB2A_LOGIN_USER_ID="$USER_ID" \
 WB2A_LOGIN_ENT_ID="$ENT_ID" \
 WB2A_LOGIN_DOMAIN="$DOMAIN" \
+WB2A_LOGIN_DEVICE_TOKEN="$DEVICE_TOKEN" \
 python3 - <<'PYEOF'
 import json, os, urllib.request, urllib.error
 
@@ -129,6 +133,7 @@ token = os.environ["WB2A_LOGIN_TOKEN"]
 user_id = os.environ["WB2A_LOGIN_USER_ID"]
 enterprise_id = os.environ["WB2A_LOGIN_ENT_ID"]
 domain = os.environ["WB2A_LOGIN_DOMAIN"]
+device_token = os.environ.get("WB2A_LOGIN_DEVICE_TOKEN", "")
 
 req = urllib.request.Request(
     "https://www.codebuddy.cn/v2/billing/meter/daily-checkin",
@@ -140,6 +145,7 @@ req = urllib.request.Request(
         "X-User-Id": user_id,
         **({"X-Enterprise-Id": enterprise_id, "X-Tenant-Id": enterprise_id} if enterprise_id else {}),
         **({"X-Domain": domain} if domain else {}),
+        **({"X-Device-Token": device_token} if device_token else {}),
     })
 try:
     with urllib.request.urlopen(req, timeout=15) as r:
@@ -177,6 +183,7 @@ WB2A_LOGIN_DOMAIN="$DOMAIN" \
 WB2A_LOGIN_USER_ID="$USER_ID" \
 WB2A_LOGIN_ENT_ID="$ENT_ID" \
 WB2A_LOGIN_NICKNAME="$NICKNAME" \
+WB2A_LOGIN_REFRESH_SUCCEEDED_AT="$REFRESH_SUCCEEDED_AT" \
 WB2A_LOGIN_REALM="$REALM" \
 WB2A_LOGIN_AUTH_FILE="$AUTH_FILE" \
 WB2A_LOGIN_ACTION="$ACTION" \
@@ -197,6 +204,9 @@ auth = {
         "realm": os.environ["WB2A_LOGIN_REALM"]
     }
 }
+_refresh_succeeded_at = os.environ.get("WB2A_LOGIN_REFRESH_SUCCEEDED_AT", "").strip()
+if _refresh_succeeded_at.isdigit() and int(_refresh_succeeded_at) > 0:
+    auth["refresh_succeeded_at"] = int(_refresh_succeeded_at)
 auth_file = os.environ["WB2A_LOGIN_AUTH_FILE"]
 # 容器内 app 运行 uid（Dockerfile USER 10001）：属主不匹配会导致账号数为 0（issue #108）
 CONTAINER_UID = 10001

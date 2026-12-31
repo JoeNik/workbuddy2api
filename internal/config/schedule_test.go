@@ -12,6 +12,9 @@ func TestDefaultScheduleActivityCount(t *testing.T) {
 	if s.ActivityReportCount != 5 {
 		t.Errorf("default ActivityReportCount=%d want 5", s.ActivityReportCount)
 	}
+	if s.KeepaliveRefreshWindow != "168h" {
+		t.Errorf("default KeepaliveRefreshWindow=%q want 168h", s.KeepaliveRefreshWindow)
+	}
 	if !s.CheckinEnabled || !s.TravelEnabled || !s.ActivityEnabled || !s.KeepaliveEnabled {
 		t.Errorf("all switches must default true: %+v", s)
 	}
@@ -89,8 +92,8 @@ func TestNormalizeScheduleEmptyHoursFallback(t *testing.T) {
 // TestNormalizeScheduleInvalidHour 非法小时快速失败并指向正确开关。
 func TestNormalizeScheduleInvalidHour(t *testing.T) {
 	cases := []struct {
-		s           Schedule
-		wantSwitch  string
+		s          Schedule
+		wantSwitch string
 	}{
 		{Schedule{CheckinHours: []int{25}}, "checkin_enabled"},
 		{Schedule{CheckinHours: []int{-1}}, "checkin_enabled"},

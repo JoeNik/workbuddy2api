@@ -166,6 +166,11 @@ func (p *Pool) applyAccountsLocked(accounts map[string]stateAccount) {
 		}
 		// （旧文件的 success_ema/error_ema 字段在 stateAccount 已删除，读取时被
 		// JSON 解码自然忽略——无害遗留，不反推不迁移；成功率 EMA 因子已删。）
+		var refreshAt *int64
+		if s.RefreshAt != nil && *s.RefreshAt >= 0 && *s.RefreshAt <= now.Unix() {
+			v := *s.RefreshAt
+			refreshAt = &v
+		}
 		e := &entry{
 			a:                &auth.Auth{UID: uid}, // placeholder，Add 时会换成完整凭证
 			credits:          s.Credits,
@@ -181,6 +186,7 @@ func (p *Pool) applyAccountsLocked(accounts map[string]stateAccount) {
 			lastSuccess:      s.LastSuccess,
 			softStreak:       s.SoftStreak,
 			sessionDeadFails: s.SessionDeadFails,
+			refreshAt:        refreshAt,
 			consecutiveFails: s.ConsecutiveFails,
 			creditsExpiring:  expiring,
 		}
@@ -253,6 +259,7 @@ func (p *Pool) adoptSnapshot(s snapshot) {
 
 func (p *Pool) applySnapshotLocked(s snapshot) {
 	p.byUID = map[string]*entry{}
+	p.quarantined = map[string]*entry{}
 	p.applyAccountsLocked(s.Accounts)
 }
 
@@ -348,7 +355,7 @@ func cooledReasonLocked(e *entry, now time.Time) (coolKind CoolKind, reason stri
 func (p *Pool) stateOverviewLocked() stateFile {
 	now := time.Now()
 	sf := stateFile{Accounts: map[string]stateAccount{}}
-	for uid, e := range p.byUID {
+	writeAccount := func(uid string, e *entry) {
 		// 模型级冷却落盘（复用既有落盘循环，不新增遍历）。只写 Until 在未来的条目，
 		// 与恢复时过期过滤同口径——落盘即清理，避免 state.json 残留已过期条目。
 		var mcs map[string]stateModelCooldown
@@ -405,6 +412,11 @@ func (p *Pool) stateOverviewLocked() stateFile {
 			du := e.degradeUntil
 			degradeUntil = &du
 		}
+		var refreshAt *int64
+		if e.refreshAt != nil {
+			v := *e.refreshAt
+			refreshAt = &v
+		}
 		// 惰性清理僵尸 reason：until 为零值或已过期时不写出 cool_kind/reason，
 		// 避免 state.json 残留「until=0001 零值 + reason=6004 model rate limit」
 		// 的不一致快照（模型级冷却不该污染账号级 coolKind/reason 域）。disabled
@@ -425,6 +437,7 @@ func (p *Pool) stateOverviewLocked() stateFile {
 			LastErr:          e.lastErr,
 			SoftStreak:       e.softStreak,
 			SessionDeadFails: e.sessionDeadFails,
+			RefreshAt:        refreshAt,
 			ConsecutiveFails: e.consecutiveFails,
 			DegradeUntil:     degradeUntil,
 			BreakerUntil:     breakerUntil,
@@ -432,6 +445,14 @@ func (p *Pool) stateOverviewLocked() stateFile {
 			CreditsExpiring:  e.creditsExpiring,
 			ModelCooldowns:   mcs,
 			ModelCosts:       mcosts,
+		}
+	}
+	for uid, e := range p.byUID {
+		writeAccount(uid, e)
+	}
+	for uid, e := range p.quarantined {
+		if _, active := p.byUID[uid]; !active {
+			writeAccount(uid, e)
 		}
 	}
 	return sf

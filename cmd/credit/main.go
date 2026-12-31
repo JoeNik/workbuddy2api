@@ -43,6 +43,7 @@ func main() {
 		authDir = v
 	}
 	up := upstream.New()
+	up.ApplyDeviceTokenEnv()
 	up.GlobalEnabled = true // 允许按 realm 路由：global 账查积分走 workbuddy.ai
 	accounts := collect(authDir, up)
 	printAccounts(accounts, pretty)

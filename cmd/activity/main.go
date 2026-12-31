@@ -40,7 +40,9 @@ type cfgFile struct {
 	StateFile string            `json:"state_file"`
 	Schedule  config.Schedule   `json:"schedule"`
 	Upstream  struct {
-		TimeoutSeconds int `json:"timeout_seconds"`
+		TimeoutSeconds  int    `json:"timeout_seconds"`
+		DeviceToken     string `json:"device_token"`
+		DeviceTokenFile string `json:"device_token_file"`
 	} `json:"upstream"`
 }
 
@@ -117,6 +119,9 @@ func main() {
 func newUpstream(c *cfgFile) *upstream.Client {
 	up := upstream.New()
 	up.GlobalEnabled = true
+	up.DeviceToken = c.Upstream.DeviceToken
+	up.DeviceTokenFile = c.Upstream.DeviceTokenFile
+	up.ApplyDeviceTokenEnv()
 	if c.Upstream.TimeoutSeconds > 0 {
 		up.HTTP.Timeout = time.Duration(c.Upstream.TimeoutSeconds) * time.Second
 	}

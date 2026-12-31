@@ -689,15 +689,24 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 
 		// token 临近过期 → 先 refresh（失败冷却换号）
 		if acct.NeedsRefresh(h.cfg.RefreshSkew) {
-			if err := h.cfg.Upstream.RefreshToken(acct); err != nil {
+			refreshResult, err := h.cfg.Upstream.RefreshTokenResult(acct)
+			if err != nil {
 				lastErr = err
 				var ue *upstream.Error
-				if errors.As(err, &ue) && ue.Kind == upstream.ErrSessionDead {
-					// 12153 一次失败不杀号（临时触发会误杀）：与 scheduler keepalive/checkin
-					// 同口径走连续计数，达到 sessionDeadThreshold 才禁用。
-					h.cfg.Pool.NoteSessionDead(acct.UID)
-				} else {
-					h.cfg.Pool.NoteError(acct.UID)
+				var sessionDead *upstream.SessionDeadError
+				if errors.As(err, &sessionDead) || (errors.As(err, &ue) && ue.Kind == upstream.ErrSessionDead) {
+					if !refreshResult.Shared {
+						outcome := h.cfg.Pool.NoteSessionDeadIfCurrent(acct.UID, acct, refreshResult.Generation)
+						if outcome == pool.SessionDeadStale {
+							log.Printf("[session] event=refresh_error_ignored uid8=%s generation=%d reason=stale_credentials", logfmt.UID8(acct.UID), refreshResult.Generation)
+						}
+					}
+				} else if !refreshResult.Shared {
+					if !h.cfg.Pool.ApplyFailureIfCurrent(acct.UID, acct, refreshResult.Generation,
+						pool.Failure{Kind: pool.FailureBreaker}) {
+						log.Printf("[session] event=refresh_error_ignored uid8=%s generation=%d reason=stale_credentials",
+							logfmt.UID8(acct.UID), refreshResult.Generation)
+					}
 				}
 				fail(acct.UID)
 				if !rotateBackoff(i, r.Context()) {
@@ -705,13 +714,10 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				}
 				continue
 			}
-			acct.BackfillRealm() // 老 auth 空 realm → 落盘前补标识（幂等：已有不动）
-			if err := acct.SaveAtomic(); err != nil {
-				// 刷新成功但落盘失败：下次启动会用旧 token，必须暴露
-				log.Printf("ERR: [server] chat refresh acct=%s: save auth failed: %v", logfmt.Label(acct.UID, acct.Nickname), err)
-			}
 		}
 
+		// 捕获发出 chat 前的凭证代际；迟到的错误响应不得惩罚已替换的新凭证。
+		requestGeneration := acct.CredentialGeneration()
 		// 客户端 IP 透传（仅 PassthroughIP 开启）：按请求取首段作为参数传入 ChatStream，
 		// 不再读写共享字段——并发请求各自携带独立 IP，互不串扰（issue：ClientIP 竞态）。
 		var clientIP string
@@ -736,7 +742,9 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			// 上游 client 已打 transport error 日志。
 			st.status = http.StatusServiceUnavailable
 			lastErr = terr
-			h.cfg.Pool.NoteFailures(acct.UID)
+			if !h.cfg.Pool.NoteFailuresIfCurrent(acct.UID, acct, requestGeneration) {
+				log.Printf("[session] event=chat_error_ignored uid8=%s generation=%d reason=stale_credentials", logfmt.UID8(acct.UID), requestGeneration)
+			}
 			fail(acct.UID)
 			if !rotateBackoff(i, r.Context()) {
 				break // ctx 取消：终止轮转（传输层错误换号退避，WAF P0-2）
@@ -815,7 +823,17 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			// lastErr 携带完整 body（uerr.Msg 在 upstream 侧截断 200 字符，透传语义
 			// 5755fe3 要求原文全量）+ Kind/RetryAfter（末端映射与冷却时长共用）。
 			lastErr = &upstream.Error{Kind: kind, Status: status, Msg: string(respBody), RetryAfter: uerr.RetryAfter}
-			h.applyErrorPolicy(acct.UID, kind, string(respBody), bareModel, uerr)
+			current := true
+			if kind == upstream.ErrSessionDead {
+				outcome := h.cfg.Pool.NoteSessionDeadIfCurrent(acct.UID, acct, requestGeneration)
+				current = outcome != pool.SessionDeadStale && outcome != pool.SessionDeadMissing
+			} else {
+				current = h.cfg.Pool.ApplyFailureIfCurrent(acct.UID, acct, requestGeneration,
+					h.classifyErrorPolicy(kind, string(respBody), bareModel, uerr))
+			}
+			if !current {
+				log.Printf("[session] event=chat_error_ignored uid8=%s generation=%d reason=stale_credentials", logfmt.UID8(acct.UID), requestGeneration)
+			}
 			fail(acct.UID)
 			// WAF IP 级 fail-fast（优先于 rotateBackoff 退避——IP 级拦截时退避无意义，
 			// 任务书设计纪律）：该次 WAF 403 喂入 IP 级状态机，若激活（短窗多号命中，
@@ -830,10 +848,10 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			}
 			continue
 		}
-		h.cfg.Pool.NoteSuccess(acct.UID)
+		h.cfg.Pool.NoteSuccessIfCurrent(acct.UID, acct, requestGeneration)
 		// 11102 负缓存清命：该账号该模型实测成功，立即解除避让（不必等 TTL 到期）。
 		// BlockModelClear 按 "11102" reason 前缀识别，只清 11102 条目、不碰 6004 独立冷却。
-		h.cfg.Pool.BlockModelClear(acct.UID, bareModel)
+		h.cfg.Pool.BlockModelClearIfCurrent(acct.UID, acct, requestGeneration, bareModel)
 		// 粘性跟随最终成功号：本轮成功的账号成为该会话的粘性绑定（覆盖旧绑定）。
 		// 若 sticky 号失败、轮换到别的号成功，这里把会话重绑到新号，多轮对话下一跳不再随机抽。
 		if stickyKey != "" && h.cfg.Session != nil {
@@ -879,7 +897,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			// 成本账本：末帧 usage 带 credit 与 token 总数时记录实测单价，
 			// 供下次选号把免费/便宜的号排在前面。
 			if credit, ok := stats.Credit(); ok {
-				h.cfg.Pool.NoteModelCost(acct.UID, bareModel, credit, stats.TotalTokens())
+				h.cfg.Pool.NoteModelCostIfCurrent(acct.UID, acct, requestGeneration, bareModel, credit, stats.TotalTokens())
 			} else if hasUsage {
 				// R9(c) 防护观测：usage 存在但 credit 缺失（如 global SSE 末帧未带 credit）。
 				// 不算合法成本观测（缺失≠0），仅记一条 WARN 协助排障，绝不写入账本。
@@ -901,7 +919,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		st.toks = completionTokens(resp)
 		// 成本账本（非流式）：从聚合响应的 usage 取 credit 与 token 总数。
 		if credit, total, ok := usageCreditTotal(resp); ok {
-			h.cfg.Pool.NoteModelCost(acct.UID, bareModel, credit, total)
+			h.cfg.Pool.NoteModelCostIfCurrent(acct.UID, acct, requestGeneration, bareModel, credit, total)
 		}
 		// metrics 采集（非流式）：与流式同口径，从同一份 usage 带出。
 		fillStatFromUsage(st, resp)
@@ -1024,11 +1042,15 @@ func rotateBackoff(i int, ctx context.Context) bool {
 // 恢复出口：CoolSoft/CoolHard 各自到期自动恢复；熔断按其指数退避截止到期；
 // 成功（NoteSuccess）清 fails/熔断；签到解冻（ReenableIfCredits→reviveCoolingLocked）只清冷却，不动熔断。
 func (h *Handler) applyErrorPolicy(uid string, kind upstream.ErrKind, body, model string, uerr *upstream.Error) {
+	h.cfg.Pool.ApplyFailure(uid, h.classifyErrorPolicy(kind, body, model, uerr))
+}
+
+func (h *Handler) classifyErrorPolicy(kind upstream.ErrKind, body, model string, uerr *upstream.Error) pool.Failure {
 	switch kind {
 	case upstream.ErrHardCredit:
 		// 402 + 余额关键词即积分耗尽：同步冷却到次日 04:00（签到任务 09/21 点恢复），
 		// 不需要异步核查（冗余）。立即换号。
-		h.cfg.Pool.CooldownUntilTomorrow4AM(uid, "余额不足")
+		return pool.Failure{Kind: pool.FailureCreditCooldown, Reason: "余额不足"}
 	case upstream.ErrSoftRate:
 		// 统一对齐上游重置时间（重构核心）：只要 body 带「将在 … 重置」，无论业务
 		// code 是 6004 还是 11140 rate-limiting 等形态，都精确冷却到该墙钟、绝不
@@ -1039,39 +1061,40 @@ func (h *Handler) applyErrorPolicy(uid string, kind upstream.ErrKind, body, mode
 		//     （普通账号级限流不该因切模型绕过）。
 		if resetAt, ok := upstream.ParseRateReset(body); ok {
 			if upstream.IsModelRateLimit(body) {
-				h.cfg.Pool.CooldownSoftForModel(uid, h.cfg.SoftCooldown, resetAt, model, "6004 model rate limit")
-				return
+				return pool.Failure{Kind: pool.FailureModelRate, Duration: h.cfg.SoftCooldown,
+					ResetAt: resetAt, Model: model, Reason: "6004 model rate limit"}
 			}
-			h.cfg.Pool.CooldownSoftRate(uid, h.cfg.SoftCooldown, resetAt, "429 rate limit")
-			return
+			return pool.Failure{Kind: pool.FailureSoftRate, Duration: h.cfg.SoftCooldown,
+				ResetAt: resetAt, Reason: "429 rate limit"}
 		}
 		// P1-2：body 无重置文案但带 Retry-After 头 → 冷却到该时刻（不做指数堆加，
 		// 与重置墙钟同一对齐语义）。头优先于「有界退避」，但**低于** body 重置文案
 		// （上方已 return）——文案是上游更权威的口径（WAF 403 报告 §2.1：intl CLI
 		// 同序，Retry-After 也只在无重置文案时兜底）。
 		if uerr != nil && uerr.RetryAfter > 0 {
-			h.cfg.Pool.CooldownSoftRate(uid, h.cfg.SoftCooldown, time.Now().Add(uerr.RetryAfter), "429 rate limit (retry-after)")
-			return
+			return pool.Failure{Kind: pool.FailureSoftRate, Duration: h.cfg.SoftCooldown,
+				ResetAt: time.Now().Add(uerr.RetryAfter), Reason: "429 rate limit (retry-after)"}
 		}
 		// 无重置时间 → 账号级有界退避（soft_rate 基数起、softStreak 翻倍、封顶
 		// soft_rate_max）；已在冷却中的兜底探测不翻倍（见 CooldownSoftRate）。
-		h.cfg.Pool.CooldownSoftRate(uid, h.cfg.SoftCooldown, time.Time{}, "429 rate limit")
+		return pool.Failure{Kind: pool.FailureSoftRate, Duration: h.cfg.SoftCooldown, Reason: "429 rate limit"}
 	case upstream.ErrWafBlock:
 		// P0-1：WAF 403（无业务信封拦截形态）。软冷却复用 CooldownSoftRate 家族
 		// （不新建平行冷却系统）：基数 wafCooldownBase（60s，抖动后落 [45s,75s]）、
 		// softStreak 指数升级、封顶 soft_rate_max、冷却中兜底探测不翻倍——全部继承
 		// 既有语义。Retry-After 头优先（P1-2，WAF 拦截页可能带该头）。不 Disable。
 		if uerr != nil && uerr.RetryAfter > 0 {
-			h.cfg.Pool.CooldownSoftRate(uid, jitterDur(wafCooldownBase), time.Now().Add(uerr.RetryAfter), "waf 403 block (retry-after)")
-			return
+			return pool.Failure{Kind: pool.FailureSoftRate, Duration: jitterDur(wafCooldownBase),
+				ResetAt: time.Now().Add(uerr.RetryAfter), Reason: "waf 403 block (retry-after)"}
 		}
-		h.cfg.Pool.CooldownSoftRate(uid, jitterDur(wafCooldownBase), time.Time{}, "waf 403 block")
+		return pool.Failure{Kind: pool.FailureSoftRate, Duration: jitterDur(wafCooldownBase), Reason: "waf 403 block"}
 	case upstream.ErrSessionDead:
-		h.cfg.Pool.Disable(uid, "12153 session dead")
+		return pool.Failure{Kind: pool.FailureDisable, Reason: "12153 session dead"}
 	case upstream.ErrNotFound:
 		// 404 短冷却（软冷却），防雪崩。固定 notFoundCooldown，不随 soft_rate 退避：
 		// 偶发路径缺失不是限流信号，不该按限流惩罚升级。
-		h.cfg.Pool.Cooldown(uid, pool.CoolSoft, notFoundCooldown, "upstream 404")
+		return pool.Failure{Kind: pool.FailureCooldown, CoolKind: pool.CoolSoft,
+			Duration: notFoundCooldown, Reason: "upstream 404"}
 	case upstream.ErrAccountFault:
 		// 账号级授权/配额故障按 **code** 分野，不再只看 msg 字面量。
 		//
@@ -1091,18 +1114,18 @@ func (h *Handler) applyErrorPolicy(uid string, kind upstream.ErrKind, body, mode
 		// 大小写不敏感（与 Classify 的 marker 匹配同口径）。
 		if strings.Contains(strings.ToLower(body), "request illegal") {
 			if upstream.HasCodeMarker(body, "11140") {
-				h.cfg.Pool.Disable(uid, "account banned by upstream (11140 request illegal), re-login required")
-				return
+				return pool.Failure{Kind: pool.FailureDisable,
+					Reason: "account banned by upstream (11140 request illegal), re-login required"}
 			}
 			// 无 11140 正面证据（11-128 / 11128 / 未知 code）→ 软冷却轮换，不永久禁用。
-			h.cfg.Pool.CooldownSoftRate(uid, h.cfg.SoftCooldown, time.Time{},
-				"request-level block (11-128/11128 request illegal), retryable")
-			return
+			return pool.Failure{Kind: pool.FailureSoftRate, Duration: h.cfg.SoftCooldown,
+				Reason: "request-level block (11-128/11128 request illegal), retryable"}
 		}
-		h.cfg.Pool.Cooldown(uid, pool.CoolSoft, h.cfg.SoftCooldown, "account fault (14017)")
+		return pool.Failure{Kind: pool.FailureCooldown, CoolKind: pool.CoolSoft,
+			Duration: h.cfg.SoftCooldown, Reason: "account fault (14017)"}
 	case upstream.ErrServer:
 		// 5xx 上游故障：Classify 已把 ≥500 判为 ErrServer，在此喂熔断计数（不再手写 status>=500）。
-		h.cfg.Pool.NoteError(uid)
+		return pool.Failure{Kind: pool.FailureBreaker}
 	case upstream.ErrContentBlocked:
 		// 内容策略拦截：内容问题非账号问题，不罚账号（无冷却/熔断/NoteError）。
 		// passthrough 首遇由 chatCompletions 内降级重试处理；最终仍拦则回 400
@@ -1125,16 +1148,17 @@ func (h *Handler) applyErrorPolicy(uid string, kind upstream.ErrKind, body, mode
 		// （与 6004 同域），写 modelCooldowns[model]，Until 为指数退避 TTL（6h 起、封顶
 		// 24h）。选号侧 healthyForModel 对该账号自动避开该模型；切模型/切账号即可用。
 		// 立即换号（本轮 continue），该账号该模型冷却，下次选号避开。
-		h.cfg.Pool.BlockModelBackoff(uid, model, upstream.ModelBlockReason)
+		return pool.Failure{Kind: pool.FailureModelBackoff, Model: model, Reason: upstream.ModelBlockReason}
 	default:
 		// 其余（ErrClient/ErrNone）：只换号不罚（防雪崩），不喂熔断。
 		// ErrClient（未知 4xx）喂连败计数（issue #114）：连续 N 次该形态失败 →
 		// 账号临时出池（NoteFailures 达阈降权），单次/偶发不罚（不误伤）。ErrNone
 		// 到这里属防御路径（status>=400 但分类成功），语义不明不喂。
 		if kind == upstream.ErrClient {
-			h.cfg.Pool.NoteFailures(uid)
+			return pool.Failure{Kind: pool.FailureConsecutive}
 		}
 	}
+	return pool.Failure{Kind: pool.FailureNone}
 }
 
 // ---------------------------------------------------------------------------
