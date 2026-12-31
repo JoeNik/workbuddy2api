@@ -66,7 +66,9 @@ func refreshLockPath(accountPath string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	base := filepath.Base(accountPath)
+	// 与 manager filelock.py 的 .lower().removesuffix(b".disabled") 逐字对齐：
+	// 文件名含大写字母时若各自哈希不同大小写，Go 与 Python 会锁不同文件。
+	base := strings.ToLower(filepath.Base(accountPath))
 	base = strings.TrimSuffix(base, ".disabled")
 	return filepath.Join(filepath.Dir(abs), ".wb-refresh-"+shortRefreshHash(base)+".lock"), nil
 }

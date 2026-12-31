@@ -41,7 +41,7 @@ func chatHeadersReq(t *testing.T, c *Client, a *auth.Auth, clientIP string) http
 // TestAgentPurposeHeadersSet ClientName 配 WorkBuddy 时四头齐全跟随该值。
 func TestAgentPurposeHeadersSet(t *testing.T) {
 	a := &auth.Auth{AccessToken: "at", UID: "u1"}
-	c := &Client{ClientName: "WorkBuddy"}
+	c := &Client{ClientName: "WorkBuddy", CNIdentity: "desktop"}
 	h := chatHeadersReq(t, c, a, "")
 	for _, tc := range []struct {
 		header string
@@ -65,7 +65,7 @@ func TestAgentPurposeHeadersSet(t *testing.T) {
 // X-IDE-* 四头齐全（Name/Type/Product 跟随 client_name，Version 跟随 client_version）。
 func TestAttributionIncludesIDEVersion(t *testing.T) {
 	a := &auth.Auth{AccessToken: "at", UID: "u1"}
-	c := &Client{ClientName: "WorkBuddy", ClientVersion: "6.0.0"}
+	c := &Client{ClientName: "WorkBuddy", ClientVersion: "6.0.0", CNIdentity: "desktop"}
 	h := chatHeadersReq(t, c, a, "")
 	for _, tc := range []struct {
 		header string
@@ -82,13 +82,13 @@ func TestAttributionIncludesIDEVersion(t *testing.T) {
 		}
 	}
 	// X-IDE-Version 缺省（client_version 空）= 按 realm 的内置默认（CN 5.9.3），四头齐全。
-	c2 := &Client{ClientName: "WorkBuddy"}
+	c2 := &Client{ClientName: "WorkBuddy", CNIdentity: "desktop"}
 	h2 := chatHeadersReq(t, c2, a, "")
 	if got := h2.Get("X-IDE-Version"); got != "5.9.3" {
 		t.Errorf("X-IDE-Version = %q want %q (default)", got, "5.9.3")
 	}
 	// 显式 ClientName="SaaS" 时 X-IDE-Version 不设（还原旧行为：只有 X-Product=SaaS）。
-	c3 := &Client{ClientName: "SaaS"}
+	c3 := &Client{ClientName: "SaaS", CNIdentity: "desktop"}
 	h3 := chatHeadersReq(t, c3, a, "")
 	if got := h3.Get("X-IDE-Version"); got != "" {
 		t.Errorf("X-IDE-Version = %q want empty (client_name=SaaS)", got)
@@ -99,7 +99,7 @@ func TestAttributionIncludesIDEVersion(t *testing.T) {
 // X-Product=WorkBuddy 且 X-IDE-* / X-Agent-Purpose 四头齐全（本 PR 核心变更）。
 func TestProductDefaultWorkBuddyFingerprint(t *testing.T) {
 	a := &auth.Auth{AccessToken: "at", UID: "u1"}
-	c := &Client{} // ClientName 空 → 默认 WorkBuddy 指纹
+	c := &Client{CNIdentity: "desktop"} // desktop 档 ClientName 空 → 默认 WorkBuddy 指纹
 	h := chatHeadersReq(t, c, a, "")
 	for hdr, want := range map[string]string{
 		// X-Product 恒 SaaS（SKU 段），产品名只由 X-IDE-* 承载。
@@ -118,7 +118,7 @@ func TestProductDefaultWorkBuddyFingerprint(t *testing.T) {
 // TestProductSaaSOptOut 显式 ClientName="SaaS" 时 X-Product=SaaS 且不设 X-IDE-*（还原旧行为）。
 func TestProductSaaSOptOut(t *testing.T) {
 	a := &auth.Auth{AccessToken: "at", UID: "u1"}
-	c := &Client{ClientName: "SaaS"} // 显式退出指纹伪造
+	c := &Client{ClientName: "SaaS", CNIdentity: "desktop"} // 显式退出指纹伪造
 	h := chatHeadersReq(t, c, a, "")
 	if got := h.Get("X-Product"); got != "SaaS" {
 		t.Errorf("X-Product = %q want %q", got, "SaaS")
@@ -134,14 +134,14 @@ func TestProductSaaSOptOut(t *testing.T) {
 // TestProductWorkBuddy_WhenConfigured client_name=WorkBuddy 时 X-Product 跟随（等价覆盖首测，保独立命名）。
 func TestProductWorkBuddy_WhenConfigured(t *testing.T) {
 	a := &auth.Auth{AccessToken: "at", UID: "u1"}
-	c := &Client{ClientName: "WorkBuddy"}
+	c := &Client{ClientName: "WorkBuddy", CNIdentity: "desktop"}
 	h := chatHeadersReq(t, c, a, "")
 	// X-Product 恒 SaaS：即使 client_name=WorkBuddy 也不跟随（官方两版实测都不是产品名）。
 	if got := h.Get("X-Product"); got != "SaaS" {
 		t.Errorf("X-Product = %q want %q", got, "SaaS")
 	}
 	// client_name 其他值：X-IDE-* 跟随，X-Product 仍是 SaaS。
-	c2 := &Client{ClientName: "MyEditor"}
+	c2 := &Client{ClientName: "MyEditor", CNIdentity: "desktop"}
 	h2 := chatHeadersReq(t, c2, a, "")
 	if got := h2.Get("X-Product"); got != "SaaS" {
 		t.Errorf("X-Product = %q want %q", got, "SaaS")

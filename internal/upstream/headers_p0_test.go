@@ -15,7 +15,7 @@ import (
 // 里「全出站覆盖」，等于给 refresh 等轻请求多发一个客户端从不发的头。
 func TestCommonHeadersCodeBuddyRequest(t *testing.T) {
 	a := &auth.Auth{AccessToken: "at", UID: "u1"}
-	c := &Client{}
+	c := &Client{CNIdentity: "desktop"}
 
 	// chat 路径：必带
 	req := mustRequest(t)

@@ -125,9 +125,10 @@ func TestLoginURLGlobalEndpoint(t *testing.T) {
 	}
 }
 
-// TestLoginURLCNEndpoint 零回归：login url（默认 cn）打到 CN base 的 state 端点，
-// Origin/Referer 为 codebuddy.cn。
+// TestLoginURLCNEndpoint desktop 档 login url（cn）打到 CN base 的 state 端点，
+// Origin/Referer 为 codebuddy.cn（CN 默认已切 Linux CLI 档，CLI 形态见 login_cli_test.go）。
 func TestLoginURLCNEndpoint(t *testing.T) {
+	t.Setenv("WB2A_CN_IDENTITY", "desktop")
 	ts, st := newFakeUpstream(t)
 	statePath := filepath.Join(t.TempDir(), "state.json")
 
@@ -225,6 +226,7 @@ func TestPollRealmMismatch(t *testing.T) {
 // TestLoginRequestsCarryDeviceTokenForCN 国内版 OAuth 三个端点（state/token/account）
 // 都必须带 X-Device-Token；缺头会 401/12153。
 func TestLoginRequestsCarryDeviceTokenForCN(t *testing.T) {
+	t.Setenv("WB2A_CN_IDENTITY", "desktop") // 设备令牌注入属桌面档（Linux CLI 豁免）
 	t.Setenv("CODEBUDDY_LOGIN_DEVICE_TOKEN", "v3:login-test-token")
 	t.Setenv("CODEBUDDY_LOGIN_DEVICE_TOKEN_FILE", "")
 	t.Setenv("WB2A_DEVICE_TOKEN_FILE", "")
@@ -272,6 +274,7 @@ func TestLoginRequestsNoDeviceTokenForGlobal(t *testing.T) {
 
 // TestLoginDeviceTokenFromFile 登录工具支持从文件读取设备令牌（裸 token 或 JSON 封装）。
 func TestLoginDeviceTokenFromFile(t *testing.T) {
+	t.Setenv("WB2A_CN_IDENTITY", "desktop")
 	t.Setenv("CODEBUDDY_LOGIN_DEVICE_TOKEN", "")
 	t.Setenv("WB2A_DEVICE_TOKEN_FILE", "")
 	t.Setenv("WORKBUDDY_DEVICE_TOKEN_FILE", "")

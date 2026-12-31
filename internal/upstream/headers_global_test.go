@@ -58,7 +58,7 @@ func TestChatHeadersGlobalRealm(t *testing.T) {
 func TestChatHeadersCNRealm(t *testing.T) {
 	a := &auth.Auth{AccessToken: "at", UID: "c1", EnterpriseID: "e1"} // CN 企业账号
 	req := mustRequest(t)
-	c := &Client{}
+	c := &Client{CNIdentity: "desktop"}
 	c.ChatHeaders(req, a, "", ChatMeta{})
 
 	if got := req.Header.Get("User-Agent"); got != defaultUAString {
@@ -120,7 +120,7 @@ func TestChatHeadersGlobalWithConfiguredDomain(t *testing.T) {
 func TestChatHeadersCNNoEnterpriseZeroRegression(t *testing.T) {
 	a := &auth.Auth{AccessToken: "at", UID: "c2"}
 	req := mustRequest(t)
-	c := &Client{}
+	c := &Client{CNIdentity: "desktop"}
 	c.ChatHeaders(req, a, "", ChatMeta{})
 
 	if got := req.Header.Get("X-No-Enterprise-Id"); got != "" {
@@ -137,7 +137,7 @@ func TestChatHeadersCNNoEnterpriseZeroRegression(t *testing.T) {
 // TestUAFamiliesByRealm UA 双族断言：chat 族首段恒驼峰、RPC 族首段即品牌 slug。
 // 同一会话里两族并存本身就是官方形态（真机 1182 条 flow 逐条核对）。
 func TestUAFamiliesByRealm(t *testing.T) {
-	c := &Client{}
+	c := &Client{CNIdentity: "desktop"}
 	global := &auth.Auth{Domain: "www.workbuddy.ai"}
 	cn := &auth.Auth{}
 
@@ -246,7 +246,7 @@ func TestChatHeadersConversationRealForm(t *testing.T) {
 func TestChatHeadersConversationPassthrough(t *testing.T) {
 	a := &auth.Auth{AccessToken: "at", UID: "c1"}
 	req := mustRequest(t)
-	c := &Client{}
+	c := &Client{CNIdentity: "desktop"}
 	c.ChatHeaders(req, a, "", ChatMeta{ConversationID: "conv-1"})
 
 	if got := req.Header.Get("X-Conversation-ID"); got != "conv-1" {
@@ -263,7 +263,7 @@ func TestChatHeadersConversationPassthrough(t *testing.T) {
 func TestChatHeadersBaggageFourMembers(t *testing.T) {
 	a := &auth.Auth{AccessToken: "at", UID: "c1"}
 	req := mustRequest(t)
-	c := &Client{}
+	c := &Client{CNIdentity: "desktop"}
 	c.ChatHeaders(req, a, "", ChatMeta{
 		ConversationID:        "conv-1",
 		ConversationRequestID: "0123456789abcdef0123456789abcdef",
@@ -284,7 +284,7 @@ func TestChatHeadersBaggageFourMembers(t *testing.T) {
 func TestChatHeadersSDKAndAgentFingerprint(t *testing.T) {
 	a := &auth.Auth{AccessToken: "at", UID: "c1"}
 	req := mustRequest(t)
-	c := &Client{}
+	c := &Client{CNIdentity: "desktop"}
 	c.ChatHeaders(req, a, "", ChatMeta{})
 
 	for hdr, want := range map[string]string{

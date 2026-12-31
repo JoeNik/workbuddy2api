@@ -53,6 +53,7 @@ func TestUserAgentDefaultEmptyKeepsClientUA(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var ua string
 			c := &Client{
+				CNIdentity:    "desktop", // 本用例断言桌面 WorkBuddy UA 形态
 				HTTP:          &http.Client{Transport: uaCaptureTransport{ua: &ua}},
 				ChatHTTP:      &http.Client{Transport: uaCaptureTransport{ua: &ua}},
 				ChatBaseCN:    "https://chat.example",
@@ -165,11 +166,12 @@ const (
 	billingUAAgentString = "BillingAgent/1"
 )
 
-// TestUserAgentDefaultWorkBuddyShape 默认（无任何配置）聊天/刷新出站 UA =
-// 官方 WorkBuddy 三段式，旧值 `CLI/2.63.2 CodeBuddy/2.63.2` 已被对齐替换。
+// TestUserAgentDefaultWorkBuddyShape desktop 档聊天出站 UA =
+// 官方 WorkBuddy 三段式（CN 默认已切 Linux CLI 身份，桌面 UA 契约由本用例钉住）。
 func TestUserAgentDefaultWorkBuddyShape(t *testing.T) {
 	a := &auth.Auth{AccessToken: "at", UID: "u1"}
 	c := &Client{
+		CNIdentity:    "desktop",
 		HTTP:          &http.Client{Transport: uaCaptureTransport{ua: new(string)}},
 		ChatHTTP:      &http.Client{Transport: uaCaptureTransport{ua: new(string)}},
 		ChatBaseCN:    "https://chat.example",
@@ -228,6 +230,7 @@ func TestUserAgentExplicitOverride(t *testing.T) {
 func TestUserAgentClientVersionOverride(t *testing.T) {
 	a := &auth.Auth{AccessToken: "at", UID: "u1"}
 	c := &Client{
+		CNIdentity:    "desktop",
 		HTTP:          &http.Client{Transport: uaCaptureTransport{ua: new(string)}},
 		ChatHTTP:      &http.Client{Transport: uaCaptureTransport{ua: new(string)}},
 		ChatBaseCN:    "https://chat.example",

@@ -36,13 +36,14 @@ import (
 // cfgFile 只取本工具需要的字段；Schedule 段直接用 internal/config.Schedule
 // （与 cmd/server 同源），其余段保持精简内联。
 type cfgFile struct {
-	AuthDir   string            `json:"auth_dir"`
-	StateFile string            `json:"state_file"`
-	Schedule  config.Schedule   `json:"schedule"`
+	AuthDir   string          `json:"auth_dir"`
+	StateFile string          `json:"state_file"`
+	Schedule  config.Schedule `json:"schedule"`
 	Upstream  struct {
 		TimeoutSeconds  int    `json:"timeout_seconds"`
 		DeviceToken     string `json:"device_token"`
 		DeviceTokenFile string `json:"device_token_file"`
+		CNIdentity      string `json:"cn_identity"`
 	} `json:"upstream"`
 }
 
@@ -105,7 +106,7 @@ func main() {
 		CheckinHours:        c.Schedule.CheckinHours,
 		TravelHours:         c.Schedule.TravelHours,
 		ActivityHours:       c.Schedule.ActivityHours,
-		KeepaliveHours:       c.Schedule.KeepaliveHours,
+		KeepaliveHours:      c.Schedule.KeepaliveHours,
 		ActivityReportCount: c.Schedule.ActivityReportCount,
 	})
 	sch.RunActivityNow()
@@ -121,6 +122,7 @@ func newUpstream(c *cfgFile) *upstream.Client {
 	up.GlobalEnabled = true
 	up.DeviceToken = c.Upstream.DeviceToken
 	up.DeviceTokenFile = c.Upstream.DeviceTokenFile
+	up.CNIdentity = c.Upstream.CNIdentity
 	up.ApplyDeviceTokenEnv()
 	if c.Upstream.TimeoutSeconds > 0 {
 		up.HTTP.Timeout = time.Duration(c.Upstream.TimeoutSeconds) * time.Second

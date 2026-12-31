@@ -27,7 +27,7 @@ const (
 	ErrNone           ErrKind = iota // 成功
 	ErrHardCredit                    // 余额不足（402 或 body 关键词）→ 长冷却
 	ErrSoftRate                      // 429 软限流 → 短冷却
-	ErrSessionDead                   // 401 + 12153 offline session 失效 → 禁用
+	ErrSessionDead                   // 显式吊销（invalid_grant / revoked+12153或401）或 Offline user session not found → 达阈值禁用
 	ErrNotFound                      // 404 上游偶发 → 短冷却，不累计错误计数（防雪崩）
 	ErrServer                        // 5xx 上游故障
 	ErrContentBlocked                // 内容策略拦截（400 + 审核文案）→ 不罚账号，走降级重试
@@ -162,7 +162,28 @@ var softRateRule = errorRule{kind: ErrSoftRate, mode: matchFold, patterns: []str
 	"请求过于频繁", "限流",
 }}
 
-var sessionDeadRule = errorRule{kind: ErrSessionDead, mode: matchExact, patterns: []string{"Offline user session not found", "12153"}}
+// isSessionDead 判定是否为「需人工重登的确定性会话失效」。
+//
+// 只认三类证据（大小写不敏感）：
+//  1. Offline user session not found（原有精确文案）；
+//  2. OAuth invalid_grant（refresh token 已被判无效）；
+//  3. revoked 且伴随 12153 或 HTTP 401 上下文。
+//
+// 裸 12153（无上述措辞）绝不判死：上游风控/网关也会抛 12153，交给
+// refresh_backoff.go 的 1/2/4/8/16 分钟指数退避与换号处理，避免误禁用健康账号。
+func isSessionDead(status int, body, lower string) bool {
+	if strings.Contains(lower, "offline user session not found") {
+		return true
+	}
+	if strings.Contains(lower, "invalid_grant") {
+		return true
+	}
+	if strings.Contains(lower, "revoked") &&
+		(strings.Contains(body, "12153") || strings.Contains(lower, "12153") || status == http.StatusUnauthorized) {
+		return true
+	}
+	return false
+}
 
 // contentBlockedRule 内容策略拦截关键词（大小写不敏感子串匹配）。
 //
@@ -499,10 +520,9 @@ func ParseRateReset(body string) (time.Time, bool) {
 //  0. 11102（IsModelBlocked）——「该后端无此模型」确定性答复，语义最具体，最先判
 //     （详见 IsModelBlocked 注释；只认 400/404，429+11102 属限流语义走第 3 层）。
 //  1. 402 —— 真正的计费余额耗尽状态码，最严、最不可自愈，最先判。
-//  2. sessionDeadRule —— 需要人工重登的终态。若 401 body 同时含 "12153" 与
-//     "rate limit"（如网关错误页混排），归 session_dead：短冷却救不活失效 session，
-//     误判为限流会让该死号留在池中反复被选中；且此层 marker 是精确词（12153 等），
-//     比限流层的大范围子串更具体，具体优先于宽泛。
+//  2. isSessionDead —— 需要人工重登的确定性终态（Offline user session not found /
+//     invalid_grant / revoked 伴随 12153 或 401）。裸 12153 不在此层判死，
+//     继续向下按状态码/限流/客户端错误分类并由 refresh 退避处理。
 //  3. accountFaultRule —— 账号级授权/配额故障（11140 request illegal auth 风控、
 //     14017 trial not activated register 未完成）。与 429 一起纳入轮换冷却，且必须
 //     先于 status==429 判定：14017 常带 429 状态码，若落到 status==429 会误归
@@ -555,8 +575,8 @@ func Classify(status int, body string) ErrKind {
 	lower := strings.ToLower(body)
 	// sessionDead / accountFault 先于 status==429（原顺序已如此，此处只是跟随
 	// 429 前移保持相对次序）：账号级终态等不来自愈，限流状态码不得掩盖它们
-	// （429+14017 必须 accountFault，401+12153 混排 "rate limit" 必须 sessionDead）。
-	if sessionDeadRule.hit(body, lower) {
+	// （429+14017 必须 accountFault，offline session/invalid_grant 混排限流词也必须 sessionDead）。
+	if isSessionDead(status, body, lower) {
 		return ErrSessionDead
 	}
 	if accountFaultRule.hit(body, lower) {
@@ -675,8 +695,9 @@ type Client struct {
 	// SanitizeFingerprints 出站请求体黑名单指纹脱敏开关（默认 true；false 完全还原）。
 	SanitizeFingerprints bool
 
-	// UserAgent 出站 User-Agent 显式覆盖（非空时全路径生效，优先于默认 WorkBuddy
-	// 三段式与 billingUA 单段式）。空 = 默认官方形态：chat/refresh/FetchModels 走
+	// UserAgent 出站 User-Agent 显式覆盖（非空时全路径生效，优先于默认 UA）。
+	// 空 = 按 CNIdentity 选默认官方形态：CN 默认 CLI 档走 `CLI/2.191.3 CodeBuddy/2.191.3`；
+	// desktop 档（及 global）chat/refresh/FetchModels 走
 	// `WorkBuddy/<ver> WorkBuddy/<ver> CLI/<cliVer>`；billing/checkin 走 `WorkBuddy/<ver>`
 	// （仅当 client_name 非空，见 billingUA）。
 	// issue #42 深挖：官网「使用端」列基于出站请求的 UA/X-Product 服务端归因，
@@ -712,6 +733,13 @@ type Client struct {
 	// （对齐官方内置 CLI 2.165.0）。config upstream.cli_version 覆盖。
 	CliVersion string
 
+	// CNIdentity 国内版出站协议身份档（config upstream.cn_identity / env WB2A_CN_IDENTITY）：
+	//   - "cli"（默认，含空值）：官方 Linux CLI 2.191.3 身份（登录/refresh/chat 同一身份，
+	//     豁免 X-Device-Token）；
+	//   - "desktop"：原 WorkBuddy 5.9.3 桌面身份回退档（保留桌面头与 X-Device-Token 注入）。
+	// 仅作用于 CN 账号，global 账号恒走国际桌面档。
+	CNIdentity string
+
 	// PassthroughIP 是否透传客户端 IP 给上游（X-Forwarded-For/X-Real-IP 首段）。
 	// 缺省 false（反代安全边界）；handler 在 chat 路径按请求把 clientIP 参数传入 ChatStream，
 	// 由 ChatHeaders 注入（不再挂共享字段，杜绝并发串扰）。
@@ -739,6 +767,7 @@ func New() *Client {
 		HTTP:                 &http.Client{Timeout: 120 * time.Second, Transport: tr},
 		ChatHTTP:             &http.Client{Timeout: 0, Transport: tr}, // 无总时长；首字节由 ResponseHeaderTimeout 管
 		SanitizeFingerprints: true,
+		CNIdentity:           "cli",
 		ChatBaseCN:           "https://copilot.tencent.com",
 		BillingBaseCN:        "https://www.codebuddy.cn",
 	}
@@ -929,7 +958,9 @@ func (c *Client) doJSON(req *http.Request) (json.RawMessage, error) {
 		return nil, fmt.Errorf("parse failed: %w (body: %s)", err, truncate(string(raw), 120))
 	}
 	if env.Code != 0 {
-		kind := Classify(resp.StatusCode, env.Msg)
+		// 传完整 raw 而非仅 env.Msg：业务码（如 code=12153）在 JSON 的 code 字段里，
+		// 只传 msg 会丢掉 code 上下文导致 revoked+12153 等判定失真。
+		kind := Classify(resp.StatusCode, string(raw))
 		if kind == ErrNone {
 			kind = ErrClient
 		}
@@ -970,7 +1001,7 @@ type RefreshPersistenceError struct{ Err error }
 func (e *RefreshPersistenceError) Error() string { return "refresh persistence failed" }
 func (e *RefreshPersistenceError) Unwrap() error { return e.Err }
 
-// SessionDeadError preserves the request generation on a refresh 12153 response.
+// SessionDeadError preserves the request generation on a confirmed session-revoked refresh response.
 type SessionDeadError struct {
 	Generation uint64
 	Err        error
@@ -1090,7 +1121,8 @@ func (c *Client) refreshToken(a *auth.Auth) (gen uint64, stale bool, err error) 
 	url := c.chatBase(a) + "/v2/plugin/auth/token/refresh"
 	ctx, cancel := context.WithTimeout(context.Background(), refreshIOTimeout)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, nil)
+	// 官方 CLI/桌面 refresh 均发空 JSON 对象 `{}`（RefreshHeaders 注释亦载明 body 为 `{}`）。
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader([]byte("{}")))
 	if err != nil {
 		return generation, false, err
 	}

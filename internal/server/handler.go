@@ -702,8 +702,16 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 						}
 					}
 				} else if !refreshResult.Shared {
-					if !h.cfg.Pool.ApplyFailureIfCurrent(acct.UID, acct, refreshResult.Generation,
-						pool.Failure{Kind: pool.FailureBreaker}) {
+					failure := pool.Failure{Kind: pool.FailureBreaker}
+					// 带退避的临时 refresh 失败（含裸 12153 指数退避与共享等待窗口）：
+					// 按退避时长软冷却并避开 RT 重放，不喂熔断计数。
+					if wait, _ := upstream.RefreshBackoff(err); wait > 0 {
+						failure = pool.Failure{
+							Kind: pool.FailureCooldown, CoolKind: pool.CoolSoft,
+							Duration: wait, Reason: "refresh backoff",
+						}
+					}
+					if !h.cfg.Pool.ApplyFailureIfCurrent(acct.UID, acct, refreshResult.Generation, failure) {
 						log.Printf("[session] event=refresh_error_ignored uid8=%s generation=%d reason=stale_credentials",
 							logfmt.UID8(acct.UID), refreshResult.Generation)
 					}

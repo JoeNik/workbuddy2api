@@ -176,6 +176,9 @@ func (c *Client) rpcUAFor(a *auth.Auth) string {
 	if c != nil && c.UserAgent != "" {
 		return c.UserAgent
 	}
+	if c.cnIdentityCLI(a) {
+		return cnCLIUserAgent
+	}
 	ver := c.clientVersion(a)
 	brand := uaBrandFor(a)
 	return brand + "/" + ver + " " + brand + "/" + ver + " CLI/" + c.cliVersion()
@@ -194,14 +197,20 @@ func (c *Client) v3ProbeUA(a *auth.Auth) string {
 	if c != nil && c.UserAgent != "" {
 		return c.UserAgent
 	}
+	if c.cnIdentityCLI(a) {
+		return cnCLIUserAgent
+	}
 	return "WorkBuddy/" + c.clientVersion(a) + " CLI/" + c.cliVersion()
 }
 
 // userAgent 返回 chat 链出站 UA。
-// 优先级：Client.UserAgent（config user_agent）显式覆盖 > 按账号 realm 的默认形态。
+// 优先级：Client.UserAgent（config user_agent）显式覆盖 > 按账号身份档的默认形态。
 func (c *Client) userAgent(a *auth.Auth) string {
 	if c != nil && c.UserAgent != "" {
 		return c.UserAgent
+	}
+	if c.cnIdentityCLI(a) {
+		return cnCLIUserAgent
 	}
 	return c.defaultWorkBuddyUAFor(a)
 }
@@ -286,6 +295,12 @@ func (c *Client) CommonHeaders(req *http.Request, a *auth.Auth) {
 	// **body** 里（machineId / sessionId 字段），不是头。旧实现按 uid 派生两个 36 hex
 	// 塞进头里，是纯粹的网关自造指纹。
 	req.Header.Set("User-Agent", c.rpcUAFor(a))
+	if c.cnIdentityCLI(a) {
+		// 官方 Linux CLI：所有第一方请求带 X-Client-* 三头，豁免 X-Device-Token。
+		injectCNCLIClientHeaders(req)
+		req.Header.Del("X-Device-Token")
+		return
+	}
 	// 设备风控头：国内版 5.13.x 在 refresh / v3-config / 模型探测 / report 等
 	// RPC 路径同样校验，缺失会 401/12153。空 token 不注入（优雅降级）。
 	c.injectDeviceToken(req, a)
@@ -356,6 +371,10 @@ type ChatMeta struct {
 // PassthroughIP=false 或 clientIP 为空时不注入 IP 头。
 // meta 为会话头族元数据，见 injectConversationHeaders。
 func (c *Client) ChatHeaders(req *http.Request, a *auth.Auth, clientIP string, meta ChatMeta) {
+	if c.cnIdentityCLI(a) {
+		c.chatHeadersCNCLI(req, a, clientIP, meta)
+		return
+	}
 	c.CommonHeaders(req, a)
 	// chat 出站头剥离：CommonHeaders 是 REST 层通用形态，桌面端 chat 并不发这几个
 	// （两版客户端真机实测逐头对照）：
@@ -698,7 +717,11 @@ func (c *Client) BillingHeaders(req *http.Request, a *auth.Auth) {
 	} else {
 		req.Header.Set("X-Domain", xDomainCN)
 	}
-	// 设备风控头：billing 域（report/travel/balance/checkin）同样注入（见 resolveDeviceToken）。
+	// 设备风控头：billing 域在桌面档注入；Linux CLI 档豁免 X-Device-Token。
+	if c.cnIdentityCLI(a) {
+		req.Header.Del("X-Device-Token")
+		return
+	}
 	c.injectDeviceToken(req, a)
 }
 
@@ -714,6 +737,10 @@ func (c *Client) BillingHeaders(req *http.Request, a *auth.Auth) {
 // 客户端这条路径**不发** X-CodeBuddy-Request 与 Accept-Language，也不发
 // X-Requested-With（XRW 只属 chat 那条链），且 body 是 `{}`。
 func (c *Client) RefreshHeaders(req *http.Request, a *auth.Auth) {
+	if c.cnIdentityCLI(a) {
+		c.refreshHeadersCNCLI(req, a)
+		return
+	}
 	c.CommonHeaders(req, a)
 	// Accept 用客户端值（与 CommonHeaders 同值，显式重申以免将来 CommonHeaders 收窄）。
 	req.Header.Set("Accept", "application/json, text/plain, */*")

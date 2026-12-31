@@ -20,9 +20,9 @@ func TestDeviceTokenInjected_WhenSet(t *testing.T) {
 	a := &auth.Auth{AccessToken: "at", UID: "u1", DeviceToken: "tok-from-auth"}
 	// 用 server 端验证而非 RoundTripper 捕获：更贴近真实注入路径。
 	for _, tc := range []struct {
-		name      string
-		apply     func(c *Client, req *http.Request)
-		wantPath  string
+		name     string
+		apply    func(c *Client, req *http.Request)
+		wantPath string
 	}{
 		{"chat", func(c *Client, req *http.Request) { c.ChatHeaders(req, a, "", ChatMeta{}) }, "/v2/chat/completions"},
 		{"billing", func(c *Client, req *http.Request) { c.BillingHeaders(req, a) }, "/v2/report"},
@@ -36,6 +36,7 @@ func TestDeviceTokenInjected_WhenSet(t *testing.T) {
 			}))
 			defer srv.Close()
 			c := &Client{
+				CNIdentity:    "desktop", // X-Device-Token 注入属桌面档契约（CLI 档豁免）
 				HTTP:          srv.Client(),
 				ChatHTTP:      srv.Client(),
 				ChatBaseCN:    srv.URL,
@@ -60,7 +61,7 @@ func TestDeviceTokenInjected_WhenSet(t *testing.T) {
 // 注入时同时剥离 X-Machine-ID / X-Session-ID（客户端从不发这两个头）。
 func TestDeviceTokenInjectedOnCommonRPC(t *testing.T) {
 	a := &auth.Auth{AccessToken: "at", UID: "u1", DeviceToken: "v3:test-token"}
-	c := &Client{}
+	c := &Client{CNIdentity: "desktop"}
 	for _, tc := range []struct {
 		name  string
 		apply func(*http.Request)
@@ -203,10 +204,10 @@ func TestDeviceTokenFromConfigOrFile_Overrides(t *testing.T) {
 	}
 
 	cases := []struct {
-		name    string
-		auth    string
-		cfg     string
-		want    string
+		name string
+		auth string
+		cfg  string
+		want string
 	}{
 		{"auth_over_config", "tok-auth", "tok-config", "tok-auth"},
 		{"config_when_auth_empty", "", "tok-config", "tok-config"},
@@ -226,11 +227,12 @@ func TestDeviceTokenFromConfigOrFile_Overrides(t *testing.T) {
 			}))
 			defer srv.Close()
 			c := &Client{
-				HTTP:           srv.Client(),
-				ChatHTTP:       srv.Client(),
-				ChatBaseCN:     srv.URL,
-				BillingBaseCN:  srv.URL,
-				DeviceToken:    tc.cfg,
+				CNIdentity:      "desktop",
+				HTTP:            srv.Client(),
+				ChatHTTP:        srv.Client(),
+				ChatBaseCN:      srv.URL,
+				BillingBaseCN:   srv.URL,
+				DeviceToken:     tc.cfg,
 				DeviceTokenFile: fp,
 			}
 			req, _ := http.NewRequest(http.MethodPost, srv.URL+"/v2/chat/completions", nil)

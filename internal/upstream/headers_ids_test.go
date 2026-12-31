@@ -18,7 +18,7 @@ var hex16Re = regexp.MustCompile(`^[0-9a-f]{16}$`)
 func TestChatHeadersConversationFullMeta(t *testing.T) {
 	a := &auth.Auth{AccessToken: "at", UID: "u1"}
 	req := mustRequest(t)
-	c := &Client{}
+	c := &Client{CNIdentity: "desktop"}
 	// 入站 trace 必须是合法 B3 形态（16/32 hex）才会被透传，否则按设计回落消息级 ID。
 	const inboundTrace = "00112233445566778899aabbccddeeff"
 	meta := ChatMeta{
@@ -72,7 +72,7 @@ func TestChatHeadersConversationFullMeta(t *testing.T) {
 // 真机语义分层（根 vs 轮），旧实现让两族恒等——「恒等」本身就是网关自造的痕迹。
 func TestChatHeadersConversationRootDiffersFromTurn(t *testing.T) {
 	req := mustRequest(t)
-	c := &Client{}
+	c := &Client{CNIdentity: "desktop"}
 	meta := ChatMeta{
 		ConversationRequestID: "0123456789abcdef0123456789abcdef",
 		RootRequestID:         "fedcba9876543210fedcba9876543210",
@@ -93,7 +93,7 @@ func TestChatHeadersConversationRootDiffersFromTurn(t *testing.T) {
 func TestChatHeadersConversationNoConvID(t *testing.T) {
 	a := &auth.Auth{AccessToken: "at", UID: "u1"}
 	req := mustRequest(t)
-	c := &Client{}
+	c := &Client{CNIdentity: "desktop"}
 	c.ChatHeaders(req, a, "", ChatMeta{ConversationRequestID: "convreq-1"})
 
 	if got := req.Header.Get("X-Conversation-ID"); !uuidV7Re.MatchString(got) {
@@ -113,7 +113,7 @@ func TestChatHeadersConversationNoConvID(t *testing.T) {
 // TestChatHeadersConversationCacheKeySource 客户端没声明会话、但有网关派生的会话键 →
 // X-Conversation-ID 按 (uid, 会话键) 稳定派生 v7：同会话多轮同值、跨账号不同值。
 func TestChatHeadersConversationCacheKeySource(t *testing.T) {
-	c := &Client{}
+	c := &Client{CNIdentity: "desktop"}
 	meta := ChatMeta{CacheKeyID: "sess-1"}
 
 	req1 := mustRequest(t)
@@ -151,7 +151,7 @@ func TestChatHeadersConversationCacheKeySource(t *testing.T) {
 func TestChatHeadersConversationEmptyMeta(t *testing.T) {
 	a := &auth.Auth{AccessToken: "at", UID: "u1"}
 	req := mustRequest(t)
-	c := &Client{}
+	c := &Client{CNIdentity: "desktop"}
 	c.ChatHeaders(req, a, "", ChatMeta{})
 
 	convReqID := req.Header.Get("X-Conversation-Request-ID")
@@ -178,7 +178,7 @@ func TestChatHeadersConversationEmptyMeta(t *testing.T) {
 func TestChatHeadersConversationInvalidInboundTrace(t *testing.T) {
 	a := &auth.Auth{AccessToken: "at", UID: "u1"}
 	req := mustRequest(t)
-	c := &Client{}
+	c := &Client{CNIdentity: "desktop"}
 	bad := "convreq-abc-123" // 非 hex：长度 13、含横线
 	c.ChatHeaders(req, a, "", ChatMeta{ConversationRequestID: bad, TraceID: bad})
 

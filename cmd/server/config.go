@@ -75,6 +75,12 @@ type Config struct {
 		// CliVersion 出站 UA 中 `CLI/<ver>` 段的版本。空 = 内置默认（对齐官方内置 CLI
 		// 2.165.0）；显式配置则随配置走。
 		CliVersion string `json:"cli_version"`
+		// CNIdentity 国内版出站协议身份档（cli / desktop）：
+		//   - "cli"（默认）：官方 Linux CLI 2.191.3 身份，登录/refresh/chat 同一身份，
+		//     豁免 X-Device-Token；
+		//   - "desktop"：原 WorkBuddy 5.9.3 桌面身份回退档。
+		// 仅作用于 CN 账号，global 账号不受影响。
+		CNIdentity string `json:"cn_identity"`
 
 		// DeviceToken 设备风控 Token（X-Device-Token 头）全局兜底。
 		// 容器内无桌面端 Turing SDK，这是把外部生成的 token 注入的入口；空 = 不注入。
@@ -184,10 +190,11 @@ func Default() *Config {
 	// Global.Enabled 缺省 true（纯 CN 行为不变：CN 账号恒判 cn，global base 不被使用）；
 	// ChatBase/BillingBase 缺省空（回落内置默认）。
 	c.Global.Enabled = true
-	// 出站指纹默认伪造官方 WorkBuddy 桌面端：UA 三段式 + X-IDE-* 头组
-	// （upstream.Client 的 attributionClientName 空值也回落 WorkBuddy，双保险）；
-	// 显式 client_name="SaaS" 还原旧行为。
+	// client_name 供 desktop 档与 billing 归因回落（WorkBuddy）；CN 请求身份由
+	// cn_identity 决定：默认 "cli"（官方 Linux CLI 2.191.3，豁免 X-Device-Token），
+	// 设 "desktop" 一键回退桌面 WorkBuddy 三段式 UA + X-IDE-* 头组；global 不受影响。
 	c.Upstream.ClientName = "WorkBuddy"
+	c.Upstream.CNIdentity = "cli"
 	c.Features.SanitizeBlacklistFingerprints = true
 	c.Prompt.Mode = "passthrough" // 缺省 passthrough：默认透传客户端原始 system；显式配置 custom 仍可覆盖回替换
 	c.Pool.MaxInFlight = 3
@@ -287,6 +294,9 @@ func applyEnv(c *Config) {
 	}
 	if v := os.Getenv("WB2A_CLI_VERSION"); v != "" {
 		c.Upstream.CliVersion = v
+	}
+	if v := os.Getenv("WB2A_CN_IDENTITY"); v != "" {
+		c.Upstream.CNIdentity = v
 	}
 	if v := os.Getenv("WB2A_PASSTHROUGH_IP"); v != "" {
 		if b, err := strconv.ParseBool(v); err == nil {
@@ -416,6 +426,14 @@ func (c *Config) normalize() error {
 	}
 	if c.KeepaliveRefreshWindowDur, err = time.ParseDuration(c.Schedule.KeepaliveRefreshWindow); err != nil {
 		return fmt.Errorf("schedule.keepalive_refresh_window: %w", err)
+	}
+	switch v := strings.ToLower(strings.TrimSpace(c.Upstream.CNIdentity)); v {
+	case "", "cli":
+		c.Upstream.CNIdentity = "cli"
+	case "desktop":
+		c.Upstream.CNIdentity = "desktop"
+	default:
+		return fmt.Errorf("upstream.cn_identity: %q 不是合法值（cli / desktop）", c.Upstream.CNIdentity)
 	}
 	return c.normalizePrompt()
 }

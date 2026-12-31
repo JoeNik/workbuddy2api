@@ -120,6 +120,7 @@ func TestContractCNChat(t *testing.T) {
 			// CN 账号无国际域声明：新建一份而不是拷贝（auth.Auth 内含互斥锁）。
 			cn := &auth.Auth{UID: a.UID, AccessToken: a.AccessToken, RefreshToken: a.RefreshToken}
 			req := mustRequest(t)
+			c.CNIdentity = "desktop" // 桌面 5.9.3 金样本契约
 			c.ChatHeaders(req, cn, "", ChatMeta{})
 			return req.Header
 		},
@@ -231,7 +232,7 @@ func TestContractBilling(t *testing.T) {
 // TestContractV3ProbeUA /v3/config 的 UA 恒为**两段单品牌**（两版真机同一形态）。
 // 三段重复品牌（CN 旧值）与 slug 首段（global 旧值）都不是该端点的形态。
 func TestContractV3ProbeUA(t *testing.T) {
-	c := &Client{}
+	c := &Client{CNIdentity: "desktop"}
 	if got := c.v3ProbeUA(&auth.Auth{}); got != "WorkBuddy/5.9.3 CLI/2.165.0" {
 		t.Errorf("CN v3 UA = %q want WorkBuddy/5.9.3 CLI/2.165.0", got)
 	}

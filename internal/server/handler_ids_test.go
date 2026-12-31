@@ -18,6 +18,7 @@ import (
 func TestChatRotationReusesConversationRequestID(t *testing.T) {
 	var reqs []http.Header
 	up := &upstream.Client{
+		CNIdentity: "desktop", // 桌面链路族（Root≠轮级、B3）契约
 		HTTP: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 			reqs = append(reqs, r.Header.Clone())
 			// 全部 402 余额不足 → 每号冷却换号，轮转后 503。

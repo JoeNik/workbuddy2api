@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"strings"
 	"time"
 )
 
@@ -78,8 +79,8 @@ func (c *Client) pendingRefresh(key string, now time.Time) error {
 	return cachedRefreshWait(d.until.Sub(now))
 }
 
-// temporaryRefreshFailure separates transient failures (network, 5xx, 408, 429)
-// from explicit auth rejections and local persistence failures.
+// temporaryRefreshFailure separates transient failures (network, 5xx, 408, 429,
+// 以及非显式吊销的裸 12153) from explicit auth rejections and local persistence failures.
 func temporaryRefreshFailure(err error) (temporary bool, retryAfter time.Duration) {
 	if err == nil {
 		return false, 0
@@ -98,6 +99,10 @@ func temporaryRefreshFailure(err error) (temporary bool, retryAfter time.Duratio
 		case ue.Status == http.StatusRequestTimeout:
 			return true, ue.RetryAfter
 		case ue.Status >= 500 && ue.Status < 600, ue.Kind == ErrServer:
+			return true, ue.RetryAfter
+		case ue.Kind != ErrSessionDead && strings.Contains(ue.Msg, "12153"):
+			// 裸 12153（无 invalid_grant / revoked / Offline session 证据）不判死，
+			// 走 1/2/4/8/16 分钟指数退避（对齐 Magpie #3143 方向与本地 refresh_wait 阶梯）。
 			return true, ue.RetryAfter
 		default:
 			return false, 0

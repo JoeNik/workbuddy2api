@@ -126,6 +126,7 @@ WB2A_LOGIN_USER_ID="$USER_ID" \
 WB2A_LOGIN_ENT_ID="$ENT_ID" \
 WB2A_LOGIN_DOMAIN="$DOMAIN" \
 WB2A_LOGIN_DEVICE_TOKEN="$DEVICE_TOKEN" \
+WB2A_LOGIN_CN_IDENTITY="${WB2A_CN_IDENTITY:-cli}" \
 python3 - <<'PYEOF'
 import json, os, urllib.request, urllib.error
 
@@ -134,19 +135,30 @@ user_id = os.environ["WB2A_LOGIN_USER_ID"]
 enterprise_id = os.environ["WB2A_LOGIN_ENT_ID"]
 domain = os.environ["WB2A_LOGIN_DOMAIN"]
 device_token = os.environ.get("WB2A_LOGIN_DEVICE_TOKEN", "")
+cn_identity = os.environ.get("WB2A_LOGIN_CN_IDENTITY", "cli").strip().lower()
+
+headers = {
+    "Authorization": "Bearer " + token,
+    "Accept": "application/json",
+    "Content-Type": "application/json",
+    "X-User-Id": user_id,
+    **({"X-Enterprise-Id": enterprise_id, "X-Tenant-Id": enterprise_id} if enterprise_id else {}),
+    **({"X-Domain": domain} if domain else {}),
+    **({"X-Device-Token": device_token} if device_token else {}),
+}
+if cn_identity != "desktop":
+    # 避免 urllib 默认 Python-urllib/3.x UA 与 CLI 登录身份冲突
+    headers.update({
+        "User-Agent": "CLI/2.191.3 CodeBuddy/2.191.3",
+        "X-Client-Version": "2.191.3",
+        "X-Client-Platform": "linux",
+        "X-Client-Product": "CodeBuddy",
+        "X-Product": "SaaS",
+    })
 
 req = urllib.request.Request(
     "https://www.codebuddy.cn/v2/billing/meter/daily-checkin",
-    method="POST", data=b"{}",
-    headers={
-        "Authorization": "Bearer " + token,
-        "Accept": "application/json",
-        "Content-Type": "application/json",
-        "X-User-Id": user_id,
-        **({"X-Enterprise-Id": enterprise_id, "X-Tenant-Id": enterprise_id} if enterprise_id else {}),
-        **({"X-Domain": domain} if domain else {}),
-        **({"X-Device-Token": device_token} if device_token else {}),
-    })
+    method="POST", data=b"{}", headers=headers)
 try:
     with urllib.request.urlopen(req, timeout=15) as r:
         body = json.loads(r.read().decode() or "{}")
